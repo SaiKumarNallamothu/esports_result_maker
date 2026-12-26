@@ -41,7 +41,8 @@ Future<TournamentViewModel> startApp(List<Tournament> tournaments) async {
 /// A Google Play that answers from memory.
 class FakeStore implements ProStore {
   final _updates = StreamController<List<PurchaseDetails>>.broadcast(sync: true);
-  List<ProPlan> offers = const [
+  /// Empty means not sold in this country. Null means Play can't be reached.
+  List<ProPlan>? offers = const [
     ProPlan(id: ProStore.monthlyId, price: '₹79.00', rawPrice: 79, currencySymbol: '₹'),
     ProPlan(id: ProStore.yearlyId, price: '₹499.00', rawPrice: 499, currencySymbol: '₹'),
   ];
@@ -49,6 +50,9 @@ class FakeStore implements ProStore {
   /// What the account owns. Null means Play can't be reached.
   List<PurchaseDetails>? owned = [];
   bool opens = true;
+
+  /// Delays the answer about what is owned.
+  Future<void>? hold;
   final bought = <String>[];
   final completed = <String>[];
 
@@ -69,7 +73,7 @@ class FakeStore implements ProStore {
   @override
   Stream<List<PurchaseDetails>> get updates => _updates.stream;
   @override
-  Future<List<ProPlan>> plans() async => offers;
+  Future<List<ProPlan>?> plans() async => offers;
   @override
   Future<bool> buy(ProPlan plan) async {
     bought.add(plan.id);
@@ -79,7 +83,11 @@ class FakeStore implements ProStore {
   @override
   Future<void> complete(PurchaseDetails purchase) async => completed.add(purchase.productID);
   @override
-  Future<List<PurchaseDetails>?> active() async => owned;
+  Future<List<PurchaseDetails>?> active() async {
+    final answer = owned;
+    await hold;
+    return answer;
+  }
 }
 
 /// A service whose account has Pro if [owned].

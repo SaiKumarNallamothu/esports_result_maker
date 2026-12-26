@@ -30,7 +30,10 @@ class _ProScreenState extends State<ProScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) context.read<ProService>().loadPlans();
+      if (!mounted) return;
+      context.read<ProService>()
+        ..refresh()
+        ..loadPlans();
     });
   }
 
@@ -66,7 +69,8 @@ class _ProScreenState extends State<ProScreen> {
           ),
         ),
       ),
-      bottomNavigationBar: pro.isPro ? null : _buildCheckout(pro),
+      bottomNavigationBar:
+          pro.isPro || pro.notSoldHere ? null : _buildCheckout(pro),
     );
   }
 
@@ -149,8 +153,10 @@ class _ProScreenState extends State<ProScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'Prices couldn\'t be loaded from Google Play. Check your connection and that you\'re signed in to the Play Store.',
+              Text(
+                pro.notSoldHere
+                    ? 'Pro isn\'t available in your country yet. You can keep using the free version.'
+                    : 'Prices couldn\'t be loaded from Google Play. Check your connection and that you\'re signed in to the Play Store.',
                 style: AppText.body,
               ),
               const SizedBox(height: 12),

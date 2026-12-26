@@ -22,7 +22,7 @@ void main() async {
 
   LicenseRegistry.addLicense(_fontLicenses);
   await HiveService.init();
-  final pro = ProService();
+  final pro = ProService()..keepChecking();
 
   runApp(
     MultiProvider(

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:esports_result_maker/data/ad_service.dart';
 import 'package:esports_result_maker/data/pro_service.dart';
 import 'package:flutter/widgets.dart';
@@ -82,5 +84,37 @@ void main() {
     await pro.restore();
     expect((pro.isPro, pro.message), (true, null));
     expect(store.completed, [ProStore.monthlyId]);
+  });
+
+  testWidgets('Pro ends within a minute, even if the app is never left', (tester) async {
+    final pro = await startPro(store: store, owned: true);
+    pro.keepChecking();
+    await tester.pump(const Duration(minutes: 3));
+    expect(pro.isPro, isTrue);
+    store.owned = [];
+    await tester.pump(const Duration(minutes: 1));
+    expect((pro.isPro, AdService.adFree.value), (false, false));
+
+    // Nothing is asked in the background.
+    pro.didChangeAppLifecycleState(AppLifecycleState.paused);
+    store.owned = [FakeStore.purchase(ProStore.monthlyId, PurchaseStatus.purchased)];
+    await tester.pump(const Duration(minutes: 5));
+    expect(pro.isPro, isFalse);
+    pro.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(pro.isPro, isTrue);
+    pro.stopChecking();
+  });
+
+  test('a late answer does not undo a purchase that just went through', () async {
+    final pro = await startBuying();
+    final slow = Completer<void>();
+    store.hold = slow.future;
+    final asked = pro.refresh();
+    store.send(FakeStore.purchase(ProStore.yearlyId, PurchaseStatus.purchased));
+    await pumpEventQueue();
+    slow.complete();
+    await asked;
+    expect(pro.isPro, isTrue);
   });
 }

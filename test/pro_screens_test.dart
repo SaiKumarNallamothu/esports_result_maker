@@ -71,13 +71,26 @@ void main() {
     expect(find.text('Share table'), findsOneWidget);
   });
 
-  testWidgets('says so when Play has no prices', (tester) async {
+  testWidgets('says so where Pro is not sold', (tester) async {
+    phone(tester, textScale: 1.3);
+    final vm = await startApp([]);
+    final pro = await startPro(store: FakeStore()..offers = []);
+    await tester.pumpWidget(wrapApp(vm, const ProScreen(), pro: pro));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('isn\'t available in your country'), findsOneWidget);
+    expect(find.textContaining('Check your connection'), findsNothing);
+    expect(find.text('Subscribe'), findsNothing);
+  });
+
+  testWidgets('says so when Play cannot be reached', (tester) async {
     phone(tester);
-    final store = FakeStore()..offers = [];
+    final store = FakeStore()..offers = null;
     final vm = await startApp([]);
     final pro = await startPro(store: store);
     await tester.pumpWidget(wrapApp(vm, const ProScreen(), pro: pro));
     await tester.pumpAndSettle();
+    expect(find.textContaining('Check your connection'), findsOneWidget);
+    expect(find.textContaining('your country'), findsNothing);
     store.offers = FakeStore().offers;
     await tester.ensureVisible(find.text('Try again'));
     await tester.pumpAndSettle();
