@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'package:google_fonts/google_fonts.dart';
-import '../../viewmodels/tournament_viewmodel.dart';
-import '../../theme/theme.dart';
-import '../../data/models.dart';
 import '../../data/ad_service.dart';
+import '../../data/game_info.dart';
+import '../../data/models.dart';
+import '../../theme/theme.dart';
+import '../../viewmodels/tournament_viewmodel.dart';
+import '../../widgets/ui_kit.dart';
+import '../scoring_presets_screen.dart';
 import 'team_management_screen.dart';
 
 class CreateTournamentScreen extends StatefulWidget {
@@ -15,626 +17,370 @@ class CreateTournamentScreen extends StatefulWidget {
 }
 
 class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
-  final _formKey = GlobalKey<FormState>();
-  final _nameController = TextEditingController();
-  final _totalTeamsController = TextEditingController(text: '16');
-  String _selectedCategory = 'bgmi'; // 'bgmi', 'pubg', 'freefire', 'custom'
-  String _selectedFormat = 'classic'; // 'classic' or 'group_fixtures'
-  int _groupCount = 3; // Default to 3 groups (A, B, C) if group format chosen
-  int _matchCount = 5;
-  int _teamCount = 16;
-  PointSystem? _selectedPointSystem;
+  static const _defaultPresets = {
+    'bgmi': 'bgmi_default',
+    'pubg': 'pubg_default',
+    'freefire': 'freefire_default',
+  };
+  static const _maxTeams = 1024;
 
-  // Group Fixture Options
+  final _formKey = GlobalKey<FormState>();
+  final _name = TextEditingController();
+  final _teams = TextEditingController(text: '16');
+  final _matches = TextEditingController(text: '5');
+  final _qualify = TextEditingController(text: '8');
+
+  String _game = 'bgmi';
+  String _format = 'classic'; // or 'group_fixtures'
   int _teamsPerMatch = 16;
   int _teamsPerGroup = 16;
-  String _qualifyRule = 'Top 8'; // Top 4, Top 6, Top 8, Top 10, Custom
-  int _customQualifyCount = 8;
-  String _distributionType = 'auto'; // 'auto' or 'manual'
+  bool _autoGroups = true;
+  String? _presetId = 'bgmi_default';
+  bool _creating = false;
 
-  final List<int> _teamCountOptions = [8, 12, 16, 20, 24];
+  bool get _grouped => _format == 'group_fixtures';
+  int get _teamCount => (int.tryParse(_teams.text) ?? 16).clamp(1, _maxTeams);
+  int get _matchCount => (int.tryParse(_matches.text) ?? 5).clamp(1, 50);
 
   @override
   void initState() {
     super.initState();
+    // Finishing this form shows an interstitial, so load one now.
+    AdService.preloadInterstitial();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final vm = Provider.of<TournamentViewModel>(context, listen: false);
-      vm.loadPresets();
-      if (vm.presets.isNotEmpty) {
-        setState(() {
-          // Select default bgmi system initially
-          _selectedPointSystem = vm.presets.firstWhere(
-            (p) => p.id == 'bgmi_default',
-            orElse: () => vm.presets.first,
-          );
-        });
-      }
+      if (mounted) context.read<TournamentViewModel>().loadPresets();
     });
   }
 
   @override
   void dispose() {
-    _nameController.dispose();
-    _totalTeamsController.dispose();
+    _name.dispose();
+    _teams.dispose();
+    _matches.dispose();
+    _qualify.dispose();
     super.dispose();
+  }
+
+  PointSystem _preset(List<PointSystem> presets) =>
+      presets.firstWhere((p) => p.id == _presetId, orElse: () => presets.first);
+
+  static const _greek = [
+    'Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon', 'Zeta', 'Eta', 'Theta', //
+    'Iota', 'Kappa', 'Lambda', 'Mu', 'Nu', 'Xi', 'Omicron', 'Pi', 'Rho',
+    'Sigma', 'Tau', 'Upsilon', 'Phi', 'Chi', 'Psi', 'Omega',
+  ];
+
+  List<String> get _groupNames {
+    if (!_autoGroups) return ['Group Alpha', 'Group Beta'];
+    return [
+      for (var i = 0; i < (_teamCount / _teamsPerGroup).ceil(); i++)
+        'Group ${i < _greek.length ? _greek[i] : i + 1}',
+    ];
+  }
+
+  Future<void> _submit(TournamentViewModel viewModel) async {
+    if (!_formKey.currentState!.validate() || viewModel.presets.isEmpty) return;
+    setState(() => _creating = true);
+    final groups = _grouped ? _groupNames : null;
+    await viewModel.createTournament(
+      name: _name.text.trim(),
+      numberOfMatches: _matchCount,
+      numberOfTeams: _teamCount,
+      pointSystem: _preset(viewModel.presets),
+      format: _format,
+      numberOfGroups: groups?.length,
+      gameCategory: _game,
+      groupNames: groups,
+      qualifyCount:
+          _grouped ? (int.tryParse(_qualify.text) ?? 8).clamp(1, 999) : null,
+      teamsPerMatch: _grouped ? _teamsPerMatch : null,
+    );
+    if (!mounted) return;
+    AdService.showInterstitial(() {
+      if (!mounted) return;
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (_) => const TeamManagementScreen()),
+      );
+    });
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final viewModel = Provider.of<TournamentViewModel>(context);
-
+    final viewModel = context.watch<TournamentViewModel>();
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('CREATE TOURNAMENT'),
-      ),
+      appBar: AppBar(title: const Text('New tournament')),
       body: Form(
         key: _formKey,
         child: Align(
           alignment: Alignment.topCenter,
-          child: Container(
-            constraints: const BoxConstraints(maxWidth: 550),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 600),
             child: SingleChildScrollView(
-              padding: const EdgeInsets.all(20.0),
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // Tournament Name Input
-                  Text(
-                    'TOURNAMENT DETAILS',
-                    style: GoogleFonts.bebasNeue(
-                      fontSize: 20,
-                      letterSpacing: 1.5,
-                      color: AppTheme.accentGold,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
                   TextFormField(
-                    controller: _nameController,
-                    style: const TextStyle(color: AppTheme.textPrimary),
+                    controller: _name,
+                    style: AppText.body,
+                    textCapitalization: TextCapitalization.words,
                     decoration: const InputDecoration(
-                      labelText: 'Tournament Name',
-                      hintText: 'e.g., BGMI Scrims Season 1',
-                      prefixIcon: Icon(Icons.emoji_events, color: AppTheme.accentGold),
+                      labelText: 'Tournament name',
+                      hintText: 'Friday Night Scrims',
                     ),
-                    validator: (value) {
-                      if (value == null || value.trim().isEmpty) {
-                        return 'Please enter a tournament name';
-                      }
-                      return null;
-                    },
+                    validator: (value) => (value ?? '').trim().isEmpty
+                        ? 'Give your tournament a name'
+                        : null,
                   ),
+                  _heading('Game'),
+                  _buildGames(),
+                  _heading('Format'),
+                  _buildFormats(),
                   const SizedBox(height: 24),
-
-                  // Game Category Selector
-                  Text(
-                    'GAME CATEGORY',
-                    style: GoogleFonts.bebasNeue(
-                      fontSize: 20,
-                      letterSpacing: 1.5,
-                      color: AppTheme.accentGold,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(child: _buildCategoryButton('bgmi', 'BGMI', const Color(0xFFF39C12))),
-                  const SizedBox(width: 8),
-                  Expanded(child: _buildCategoryButton('pubg', 'PUBG', const Color(0xFFE74C3C))),
-                  const SizedBox(width: 8),
-                  Expanded(child: _buildCategoryButton('freefire', 'FREE FIRE', const Color(0xFFE67E22))),
-                  const SizedBox(width: 8),
-                  Expanded(child: _buildCategoryButton('custom', 'CUSTOM', const Color(0xFF3498DB))),
-                ],
-              ),
-              const SizedBox(height: 24),
-
-              // Tournament Format Selector
-              Text(
-                'TOURNAMENT FORMAT / FIXTURE TYPE',
-                style: GoogleFonts.bebasNeue(
-                  fontSize: 20,
-                  letterSpacing: 1.5,
-                  color: AppTheme.accentGold,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: _buildFormatButton('classic', 'CLASSIC (ALL-IN)', Icons.layers_outlined),
+                  _countRow('Matches', _matches, 50),
+                  const SizedBox(height: 20),
+                  _countRow('Teams', _teams, _maxTeams),
+                  const SizedBox(height: 10),
+                  _options(
+                    _grouped ? const [32, 48, 64, 128] : const [8, 12, 16, 20, 24],
+                    selected: _teamCount,
+                    onSelected: (n) => _teams.text = '$n',
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: _buildFormatButton('group_fixtures', 'GROUP FIXTURES', Icons.grid_view_outlined),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-
-              // Group Fixtures Configuration (Only shown if Group Fixtures is chosen)
-              if (_selectedFormat == 'group_fixtures') ...[
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: AppTheme.surfaceCard,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: AppTheme.dividerColor),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'TEAMS PER MATCH',
-                        style: GoogleFonts.bebasNeue(
-                          fontSize: 15,
-                          letterSpacing: 1,
-                          color: AppTheme.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [12, 16, 20].map((tpm) {
-                          final isSelected = _teamsPerMatch == tpm;
-                          return Expanded(
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 4.0),
-                              child: InkWell(
-                                onTap: () => setState(() => _teamsPerMatch = tpm),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(vertical: 10),
-                                  alignment: Alignment.center,
-                                  decoration: BoxDecoration(
-                                    color: isSelected ? AppTheme.neonBlue : AppTheme.surface,
-                                    borderRadius: BorderRadius.circular(6),
-                                    border: Border.all(
-                                      color: isSelected ? AppTheme.neonBlue : AppTheme.dividerColor,
-                                    ),
-                                  ),
-                                  child: Text(
-                                    '$tpm Teams',
-                                    style: GoogleFonts.bebasNeue(
-                                      fontSize: 14,
-                                      color: isSelected ? AppTheme.background : AppTheme.textPrimary,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          );
-                        }).toList(),
-                      ),
-                      const SizedBox(height: 20),
-
-                      // Qualification Rules
-                      Text(
-                        'QUALIFICATION RULES (QUALIFY PER GROUP)',
-                        style: GoogleFonts.bebasNeue(
-                          fontSize: 15,
-                          letterSpacing: 1,
-                          color: AppTheme.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      DropdownButtonFormField<String>(
-                        value: _qualifyRule,
-                        dropdownColor: AppTheme.surfaceCard,
-                        style: GoogleFonts.poppins(color: AppTheme.textPrimary, fontSize: 14),
-                        decoration: const InputDecoration(
-                          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                          border: OutlineInputBorder(),
-                        ),
-                        items: ['Top 4', 'Top 6', 'Top 8', 'Top 10', 'Custom'].map((rule) {
-                          return DropdownMenuItem<String>(
-                            value: rule,
-                            child: Text(rule),
-                          );
-                        }).toList(),
-                        onChanged: (val) {
-                          if (val != null) {
-                            setState(() {
-                              _qualifyRule = val;
-                              if (val != 'Custom') {
-                                _customQualifyCount = int.parse(val.split(' ')[1]);
-                              }
-                            });
-                          }
-                        },
-                      ),
-                      if (_qualifyRule == 'Custom') ...[
-                        const SizedBox(height: 12),
-                        TextFormField(
-                          initialValue: _customQualifyCount.toString(),
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(
-                            labelText: 'Custom Qualify Count',
-                            hintText: 'e.g. 5',
-                          ),
-                          style: const TextStyle(color: AppTheme.textPrimary),
-                          onChanged: (val) {
-                            final parsed = int.tryParse(val);
-                            if (parsed != null && parsed > 0) {
-                              _customQualifyCount = parsed;
-                            }
-                          },
-                        ),
-                      ],
-                      const SizedBox(height: 20),
-
-                      // Distribution Type
-                      Text(
-                        'TEAM DISTRIBUTION TYPE',
-                        style: GoogleFonts.bebasNeue(
-                          fontSize: 15,
-                          letterSpacing: 1,
-                          color: AppTheme.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: ElevatedButton(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: _distributionType == 'auto' ? AppTheme.accentGold : AppTheme.surface,
-                                foregroundColor: _distributionType == 'auto' ? AppTheme.background : AppTheme.textPrimary,
-                                padding: const EdgeInsets.symmetric(vertical: 12),
-                              ),
-                              onPressed: () => setState(() => _distributionType = 'auto'),
-                              child: const Text('AUTO'),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: ElevatedButton(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: _distributionType == 'manual' ? AppTheme.accentGold : AppTheme.surface,
-                                foregroundColor: _distributionType == 'manual' ? AppTheme.background : AppTheme.textPrimary,
-                                padding: const EdgeInsets.symmetric(vertical: 12),
-                              ),
-                              onPressed: () => setState(() => _distributionType = 'manual'),
-                              child: const Text('MANUAL'),
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (_distributionType == 'auto') ...[
-                        const SizedBox(height: 16),
-                        Text(
-                          'TEAMS PER GROUP',
-                          style: GoogleFonts.bebasNeue(
-                            fontSize: 13,
-                            letterSpacing: 1,
-                            color: AppTheme.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        DropdownButtonFormField<int>(
-                          value: _teamsPerGroup,
-                          dropdownColor: AppTheme.surfaceCard,
-                          style: GoogleFonts.poppins(color: AppTheme.textPrimary, fontSize: 14),
-                          decoration: const InputDecoration(
-                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                            border: OutlineInputBorder(),
-                          ),
-                          items: [8, 12, 16, 20, 24].map((count) {
-                            return DropdownMenuItem<int>(
-                              value: count,
-                              child: Text('$count Teams'),
-                            );
-                          }).toList(),
-                          onChanged: (val) {
-                            if (val != null) {
-                              setState(() => _teamsPerGroup = val);
-                            }
-                          },
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 24),
-              ],
-
-              // Match Count Selector
-              Text(
-                'TOTAL MATCHES',
-                style: GoogleFonts.bebasNeue(
-                  fontSize: 20,
-                  letterSpacing: 1.5,
-                  color: AppTheme.accentGold,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                decoration: BoxDecoration(
-                  color: AppTheme.surface,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: AppTheme.dividerColor),
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      '$_matchCount Matches',
-                      style: theme.textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.w600),
-                    ),
-                    Row(
-                      children: [
-                        IconButton(
-                          icon: const Icon(Icons.remove_circle_outline, color: AppTheme.neonBlue),
-                          onPressed: _matchCount > 1 ? () => setState(() => _matchCount--) : null,
-                        ),
-                        const SizedBox(width: 8),
-                        IconButton(
-                          icon: const Icon(Icons.add_circle_outline, color: AppTheme.neonBlue),
-                          onPressed: _matchCount < 50 ? () => setState(() => _matchCount++) : null,
-                        ),
-                      ],
-                    ),
+                  if (_grouped) ...[
+                    const SizedBox(height: 24),
+                    _buildGroupOptions(),
                   ],
-                ),
+                  _heading('Scoring'),
+                  if (viewModel.presets.isNotEmpty)
+                    _buildScoring(viewModel.presets),
+                ],
               ),
-              const SizedBox(height: 24),
+            ),
+          ),
+        ),
+      ),
+      bottomNavigationBar: BottomActions(
+        child: FilledButton(
+          onPressed: _creating ? null : () => _submit(viewModel),
+          child: const Text('Create and add teams'),
+        ),
+      ),
+    );
+  }
 
-              // Team Count Selection
-              Text(
-                'NUMBER OF TEAMS',
-                style: GoogleFonts.bebasNeue(
-                  fontSize: 20,
-                  letterSpacing: 1.5,
-                  color: AppTheme.accentGold,
-                ),
-              ),
-              const SizedBox(height: 12),
-              if (_selectedFormat == 'group_fixtures') ...[
-                TextFormField(
-                  controller: _totalTeamsController,
-                  keyboardType: TextInputType.number,
-                  style: const TextStyle(color: AppTheme.textPrimary),
-                  decoration: const InputDecoration(
-                    labelText: 'Total Teams',
-                    hintText: 'e.g., 16, 32, 64, 128, 256, 512, 1024',
-                    prefixIcon: Icon(Icons.people, color: AppTheme.neonBlue),
+  Widget _heading(String text) => Padding(
+        padding: const EdgeInsets.only(top: 26, bottom: 10),
+        child: Text(text, style: AppText.section),
+      );
+
+  Widget _buildGames() {
+    return Row(
+      children: [
+        for (final (i, game) in GameInfo.all.indexed) ...[
+          if (i > 0) const SizedBox(width: 8),
+          Expanded(
+            child: SelectTile(
+              selected: _game == game.id,
+              padding: const EdgeInsets.fromLTRB(4, 14, 4, 12),
+              onTap: () => setState(() {
+                _game = game.id;
+                _presetId = _defaultPresets[game.id] ?? _presetId;
+              }),
+              child: Column(
+                children: [
+                  Container(
+                    width: 22,
+                    height: 5,
+                    decoration: ShapeDecoration(
+                      color: _game == game.id ? AppColors.onAccent : game.color,
+                      shape: cutCorner(3),
+                    ),
                   ),
-                  validator: (value) {
-                    if (value == null || value.trim().isEmpty) {
-                      return 'Please enter total number of teams';
-                    }
-                    final count = int.tryParse(value);
-                    if (count == null || count <= 0) {
-                      return 'Please enter a valid positive number';
-                    }
-                    return null;
-                  },
-                  onChanged: (val) {
-                    final parsed = int.tryParse(val);
-                    if (parsed != null) {
-                      setState(() {
-                        _teamCount = parsed;
-                      });
-                    }
-                  },
-                ),
-              ] else ...[
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: _teamCountOptions.map((count) {
-                    final isSelected = _teamCount == count;
-                    return Expanded(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4.0),
-                        child: InkWell(
-                          onTap: () => setState(() => _teamCount = count),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(vertical: 12),
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              color: isSelected ? AppTheme.accentGold : AppTheme.surface,
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: isSelected ? AppTheme.accentGold : AppTheme.dividerColor,
-                              ),
-                            ),
-                            child: Text(
-                              '$count',
-                              style: GoogleFonts.bebasNeue(
-                                fontSize: 18,
-                                color: isSelected ? AppTheme.background : AppTheme.textPrimary,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ],
-              const SizedBox(height: 24),
-
-              // Point System Preset Selector
-              Text(
-                'POINT SYSTEM',
-                style: GoogleFonts.bebasNeue(
-                  fontSize: 20,
-                  letterSpacing: 1.5,
-                  color: AppTheme.accentGold,
-                ),
+                  const SizedBox(height: 8),
+                  FittedBox(child: Text(game.label)),
+                ],
               ),
-              const SizedBox(height: 12),
-              if (viewModel.presets.isNotEmpty)
-                DropdownButtonFormField<PointSystem>(
-                  value: _selectedPointSystem ?? viewModel.presets.first,
-                  decoration: const InputDecoration(
-                    prefixIcon: Icon(Icons.rule, color: AppTheme.neonBlue),
-                  ),
-                  dropdownColor: AppTheme.surfaceCard,
-                  items: viewModel.presets.map((preset) {
-                    return DropdownMenuItem<PointSystem>(
-                      value: preset,
-                      child: Text(
-                        preset.name,
-                        style: GoogleFonts.poppins(color: AppTheme.textPrimary, fontSize: 14),
-                      ),
-                    );
-                  }).toList(),
-                  onChanged: (val) {
-                    setState(() {
-                      _selectedPointSystem = val;
-                    });
-                  },
-                )
-              else
-                const Padding(
-                  padding: EdgeInsets.all(8.0),
-                  child: Text('Loading scoring options...'),
-                ),
-              const SizedBox(height: 48),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
 
-              // Submit Button
-              ElevatedButton(
-                onPressed: () => _submitForm(viewModel),
-                style: ElevatedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 16),
+  Widget _buildFormats() {
+    Widget option(String id, String title, String description) {
+      final selected = _format == id;
+      return Expanded(
+        child: SelectTile(
+          selected: selected,
+          onTap: () => setState(() {
+            _format = id;
+            // Groups need at least two groups' worth of teams.
+            if (_grouped && _teamCount <= _teamsPerGroup) {
+              _teams.text = '${_teamsPerGroup * 2}';
+            }
+          }),
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title, style: const TextStyle(fontSize: 19)),
+              const SizedBox(height: 4),
+              Text(
+                description,
+                style: AppText.small.copyWith(
+                  color: selected ? AppColors.onAccent : AppColors.muted,
                 ),
-                child: const Text('CONTINUE TO TEAM SETUP'),
               ),
             ],
           ),
         ),
-      ),
-    ),
-  ),
-);
-  }
+      );
+    }
 
-  Widget _buildCategoryButton(String cat, String label, Color color) {
-    final isSelected = _selectedCategory == cat;
-    return InkWell(
-      onTap: () {
-        setState(() {
-          _selectedCategory = cat;
-          final vm = Provider.of<TournamentViewModel>(context, listen: false);
-          if (cat == 'bgmi') {
-            final found = vm.presets.firstWhere((p) => p.id == 'bgmi_default', orElse: () => vm.presets.first);
-            _selectedPointSystem = found;
-          } else if (cat == 'pubg') {
-            final found = vm.presets.firstWhere((p) => p.id == 'pubg_default', orElse: () => vm.presets.first);
-            _selectedPointSystem = found;
-          } else if (cat == 'freefire') {
-            final found = vm.presets.firstWhere((p) => p.id == 'freefire_default', orElse: () => vm.presets.first);
-            _selectedPointSystem = found;
-          }
-        });
-      },
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: isSelected ? color.withOpacity(0.15) : AppTheme.surface,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: isSelected ? color : AppTheme.dividerColor,
-            width: isSelected ? 1.5 : 1.0,
-          ),
-        ),
-        child: Text(
-          label,
-          style: GoogleFonts.bebasNeue(
-            fontSize: 13,
-            letterSpacing: 0.5,
-            color: isSelected ? color : AppTheme.textPrimary,
-          ),
-        ),
+    return IntrinsicHeight(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          option('classic', 'One lobby', 'Every team plays every match'),
+          const SizedBox(width: 10),
+          option('group_fixtures', 'Groups', 'Groups meet in turn, best qualify'),
+        ],
       ),
     );
   }
 
-  Widget _buildFormatButton(String format, String label, IconData icon) {
-    final isSelected = _selectedFormat == format;
-    return InkWell(
-      onTap: () => setState(() => _selectedFormat = format),
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
-        decoration: BoxDecoration(
-          color: isSelected ? AppTheme.accentGold : AppTheme.surface,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: isSelected ? AppTheme.accentGold : AppTheme.dividerColor,
-          ),
+  Widget _countRow(String label, TextEditingController controller, int max) {
+    return Row(
+      children: [
+        Expanded(child: Text(label, style: AppText.section)),
+        CountField(
+          controller: controller,
+          label: label.toLowerCase(),
+          min: 1,
+          max: max,
+          onChanged: (_) => setState(() {}),
         ),
-        child: Column(
-          children: [
-            Icon(
-              icon,
-              size: 24,
-              color: isSelected ? AppTheme.background : AppTheme.accentGold,
+      ],
+    );
+  }
+
+  Widget _options(
+    List<int> values, {
+    required int selected,
+    required ValueChanged<int> onSelected,
+  }) {
+    return Row(
+      children: [
+        for (final (i, value) in values.indexed) ...[
+          if (i > 0) const SizedBox(width: 8),
+          Expanded(
+            child: SelectTile(
+              selected: value == selected,
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              onTap: () => setState(() => onSelected(value)),
+              child: Text('$value', textAlign: TextAlign.center),
             ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildGroupOptions() {
+    return Panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _countRow('Qualify per group', _qualify, 999),
+          const SizedBox(height: 18),
+          const Text('Teams per match', style: AppText.section),
+          const SizedBox(height: 8),
+          _options(
+            const [12, 16, 20],
+            selected: _teamsPerMatch,
+            onSelected: (n) => _teamsPerMatch = n,
+          ),
+          const SizedBox(height: 10),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: _autoGroups,
+            onChanged: (value) => setState(() => _autoGroups = value),
+            title: const Text('Create groups for me', style: AppText.section),
+            subtitle: Text(
+              _autoGroups
+                  ? 'Makes ${_groupNames.length} ${_groupNames.length == 1 ? 'group' : 'groups'} from $_teamCount teams'
+                  : 'Starts with two groups you can edit',
+              style: AppText.small,
+            ),
+          ),
+          if (_autoGroups) ...[
             const SizedBox(height: 8),
-            Text(
-              label,
-              textAlign: TextAlign.center,
-              style: GoogleFonts.bebasNeue(
-                fontSize: 14,
-                letterSpacing: 1,
-                color: isSelected ? AppTheme.background : AppTheme.textPrimary,
-              ),
+            const Text('Teams per group', style: AppText.section),
+            const SizedBox(height: 8),
+            _options(
+              const [8, 12, 16, 20, 24],
+              selected: _teamsPerGroup,
+              onSelected: (n) => _teamsPerGroup = n,
             ),
           ],
-        ),
+        ],
       ),
     );
   }
 
-  void _submitForm(TournamentViewModel viewModel) async {
-    if (_formKey.currentState?.validate() ?? false) {
-      if (_selectedPointSystem == null && viewModel.presets.isNotEmpty) {
-        _selectedPointSystem = viewModel.presets.first;
-      }
-      if (_selectedPointSystem == null) return;
+  Widget _buildScoring(List<PointSystem> presets) {
+    final preset = _preset(presets);
+    return Panel(
+      onTap: () => _pickScoring(presets),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(child: Text(preset.name, style: AppText.name)),
+              Text(
+                'Change',
+                style: AppText.button.copyWith(
+                  fontSize: 16,
+                  color: AppColors.accent,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          PointsChart(preset),
+          const SizedBox(height: 10),
+          Text(
+            'Points by position, plus ${preset.finishPoints} per kill',
+            style: AppText.small,
+          ),
+        ],
+      ),
+    );
+  }
 
-      List<String>? groupNames;
-      if (_selectedFormat == 'group_fixtures') {
-        if (_distributionType == 'auto') {
-          final int numGroups = (_teamCount / _teamsPerGroup).ceil();
-          final greekNames = ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon', 'Zeta', 'Eta', 'Theta', 'Iota', 'Kappa', 'Lambda', 'Mu', 'Nu', 'Xi', 'Omicron', 'Pi', 'Rho', 'Sigma', 'Tau', 'Upsilon', 'Phi', 'Chi', 'Psi', 'Omega'];
-          groupNames = List.generate(numGroups, (i) {
-            if (i < greekNames.length) {
-              return 'Group ${greekNames[i]}';
-            } else {
-              return 'Group ${i + 1}';
-            }
-          });
-        } else {
-          groupNames = ['Group Alpha', 'Group Beta'];
-        }
-      }
-
-      await viewModel.createTournament(
-        name: _nameController.text.trim(),
-        numberOfMatches: _matchCount,
-        numberOfTeams: _teamCount,
-        pointSystem: _selectedPointSystem!,
-        format: _selectedFormat,
-        numberOfGroups: _selectedFormat == 'group_fixtures' ? groupNames?.length : null,
-        gameCategory: _selectedCategory,
-        groupNames: groupNames,
-        qualifyCount: _selectedFormat == 'group_fixtures' ? _customQualifyCount : null,
-        teamsPerMatch: _selectedFormat == 'group_fixtures' ? _teamsPerMatch : null,
-      );
-
-      if (mounted) {
-        AdService.showInterstitialAd(() {
-          if (mounted) {
-            Navigator.pushReplacement(
-              context,
-              MaterialPageRoute(builder: (_) => const TeamManagementScreen()),
-            );
-          }
-        });
-      }
-    }
+  Future<void> _pickScoring(List<PointSystem> presets) async {
+    final current = _preset(presets).id;
+    final picked = await showAppSheet<String>(
+      context,
+      title: 'Scoring system',
+      builder: (context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final preset in presets)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: SelectTile(
+                selected: preset.id == current,
+                onTap: () => Navigator.pop(context, preset.id),
+                child: Text(preset.name),
+              ),
+            ),
+        ],
+      ),
+    );
+    if (picked != null && mounted) setState(() => _presetId = picked);
   }
 }

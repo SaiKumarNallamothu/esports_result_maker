@@ -1,486 +1,549 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'package:google_fonts/google_fonts.dart';
-import '../../viewmodels/tournament_viewmodel.dart';
-import '../../theme/theme.dart';
+import '../../data/game_info.dart';
 import '../../data/models.dart';
+import '../../theme/theme.dart';
+import '../../viewmodels/tournament_viewmodel.dart';
+import '../../widgets/ui_kit.dart';
+import 'finishing_order_sheet.dart';
+import 'result_table_screen.dart';
 
 class MatchEntryScreen extends StatefulWidget {
-  const MatchEntryScreen({super.key});
+  /// Match to open. Defaults to the first one without results.
+  final int? initialMatch;
+  const MatchEntryScreen({super.key, this.initialMatch});
 
   @override
   State<MatchEntryScreen> createState() => _MatchEntryScreenState();
 }
 
+/// What has been typed for one team.
+class _Entry {
+  int? placement;
+  final TextEditingController kills;
+  final TextEditingController bonus;
+  final TextEditingController penalty;
+  bool expanded;
+
+  _Entry(MatchResult? result)
+      : placement = (result?.placement ?? 0) == 0 ? null : result!.placement,
+        kills = TextEditingController(text: '${result?.finishes ?? 0}'),
+        bonus = TextEditingController(text: '${result?.bonusPoints ?? 0}'),
+        penalty = TextEditingController(text: '${result?.penaltyPoints ?? 0}'),
+        expanded =
+            (result?.bonusPoints ?? 0) > 0 || (result?.penaltyPoints ?? 0) > 0;
+
+  static int _read(TextEditingController c) =>
+      (int.tryParse(c.text.trim()) ?? 0).clamp(0, 999);
+
+  int get killCount => _read(kills);
+  int get bonusPoints => _read(bonus);
+  int get penaltyPoints => _read(penalty);
+
+  void dispose() {
+    kills.dispose();
+    bonus.dispose();
+    penalty.dispose();
+  }
+}
+
 class _MatchEntryScreenState extends State<MatchEntryScreen> {
-  int _selectedMatchNumber = 1;
-  final Map<String, int?> _selectedPlacements = {};
-  final Map<String, TextEditingController> _finishesControllers = {};
-  final Map<String, TextEditingController> _bonusControllers = {};
-  final Map<String, TextEditingController> _penaltyControllers = {};
-  final _formKey = GlobalKey<FormState>();
+  late int _match;
+  Map<String, _Entry> _entries = {};
+  bool _dirty = false;
+
+  TournamentViewModel get _viewModel => context.read<TournamentViewModel>();
 
   @override
   void initState() {
     super.initState();
-    _loadMatchResults();
+    final tournament = _viewModel.activeTournament;
+    _match = widget.initialMatch ?? tournament?.nextMatch ?? 1;
+    _load();
   }
 
   @override
   void dispose() {
-    _disposeControllers();
+    for (final entry in _entries.values) {
+      entry.dispose();
+    }
     super.dispose();
   }
 
-  void _disposeControllers() {
-    for (var c in _finishesControllers.values) {
-      c.dispose();
-    }
-    for (var c in _bonusControllers.values) {
-      c.dispose();
-    }
-    for (var c in _penaltyControllers.values) {
-      c.dispose();
-    }
-    _finishesControllers.clear();
-    _bonusControllers.clear();
-    _penaltyControllers.clear();
-    _selectedPlacements.clear();
+  void _load() {
+    final old = _entries;
+    final tournament = _viewModel.activeTournament;
+    if (tournament == null) return;
+    final results = {
+      for (final r in tournament.matchAt(_match)?.results ?? <MatchResult>[])
+        r.teamId: r,
+    };
+    _entries = {
+      for (final team in tournament.teamsInMatch(_match))
+        team.id: _Entry(results[team.id]),
+    };
+    _dirty = false;
+    // The old fields are still on screen until the next frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      for (final entry in old.values) {
+        entry.dispose();
+      }
+    });
   }
 
-  void _loadMatchResults() {
-    _disposeControllers();
+  void _changed() => setState(() => _dirty = true);
 
-    final viewModel = Provider.of<TournamentViewModel>(context, listen: false);
-    final tournament = viewModel.activeTournament;
-    if (tournament == null) return;
+  int _points(PointSystem system, _Entry e) =>
+      (system.positionPoints[e.placement] ?? 0) +
+      e.killCount * system.finishPoints +
+      e.bonusPoints -
+      e.penaltyPoints;
 
-    // Find if match already exists
-    final match = tournament.matches.firstWhere(
-      (m) => m.matchNumber == _selectedMatchNumber,
-      orElse: () => Match(matchNumber: _selectedMatchNumber, results: []),
-    );
+  /// Two teams share a position. Only possible in results saved before the
+  /// position picker started swapping.
+  bool get _hasDuplicates {
+    final placed = _entries.values.map((e) => e.placement).nonNulls.toList();
+    return placed.toSet().length != placed.length;
+  }
 
-    for (var team in tournament.teams) {
-      // Find team's result in this match
-      final result = match.results.firstWhere(
-        (r) => r.teamId == team.id,
-        orElse: () => MatchResult(
-          teamId: team.id,
-          placement: 0,
-          finishes: 0,
-          bonusPoints: 0,
-          penaltyPoints: 0,
+  bool _save() {
+    if (_hasDuplicates) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Two teams have the same position. Fix that, then save.'),
         ),
       );
-
-      // Set values
-      _selectedPlacements[team.id] = result.placement == 0 ? null : result.placement;
-      _finishesControllers[team.id] = TextEditingController(
-        text: result.finishes.toString(),
-      );
-      _bonusControllers[team.id] = TextEditingController(
-        text: result.bonusPoints.toString(),
-      );
-      _penaltyControllers[team.id] = TextEditingController(
-        text: result.penaltyPoints.toString(),
-      );
+      return false;
     }
+    final tournament = _viewModel.activeTournament!;
+    _viewModel.updateMatchResults(_match, [
+      for (final team in tournament.teams)
+        MatchResult(
+          teamId: team.id,
+          placement: _entries[team.id]?.placement ?? 0,
+          finishes: _entries[team.id]?.killCount ?? 0,
+          bonusPoints: _entries[team.id]?.bonusPoints ?? 0,
+          penaltyPoints: _entries[team.id]?.penaltyPoints ?? 0,
+        ),
+    ]);
+    _dirty = false;
+    return true;
+  }
+
+  /// Returns true when it is safe to leave the current match.
+  Future<bool> _resolveUnsaved() async {
+    if (!_dirty) return true;
+    final save = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Save match $_match?'),
+        content: const Text('You have changes that aren\'t saved yet.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Discard'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (save == null || !mounted) return false;
+    return save ? _save() : true;
+  }
+
+  Future<void> _switchTo(int match) async {
+    if (match == _match || !await _resolveUnsaved() || !mounted) return;
+    setState(() {
+      _match = match;
+      _load();
+    });
+  }
+
+  void _saveAndShow() {
+    if (!_save()) return;
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(builder: (_) => ResultTableScreen(initialMatch: _match)),
+    );
+  }
+
+  Future<void> _tapInOrder(List<Team> teams) async {
+    final placed = teams.where((t) => _entries[t.id]!.placement != null).toList()
+      ..sort((a, b) =>
+          _entries[a.id]!.placement!.compareTo(_entries[b.id]!.placement!));
+    // Carry on from what is there only if it runs 1, 2, 3 without gaps.
+    final unbroken = [
+      for (final (i, t) in placed.indexed) _entries[t.id]!.placement == i + 1,
+    ].every((ok) => ok);
+    final order = await showAppSheet<List<String>>(
+      context,
+      title: 'Finishing order',
+      builder: (_) => FinishingOrderSheet(
+        teams: teams,
+        initial: unbroken ? [for (final t in placed) t.id] : const [],
+      ),
+    );
+    if (order == null || !mounted) return;
+    for (final t in teams) {
+      final place = order.indexOf(t.id) + 1;
+      _entries[t.id]!.placement = place == 0 ? null : place;
+    }
+    _changed();
+  }
+
+  Future<void> _pickPosition(List<Team> teams, Team team) async {
+    final entry = _entries[team.id]!;
+    final holders = {
+      for (final t in teams)
+        if (_entries[t.id]!.placement != null) _entries[t.id]!.placement!: t,
+    };
+    // 0 clears the position; dismissing the sheet returns null.
+    final picked = await showAppSheet<int>(
+      context,
+      title: 'Where did ${team.name} finish?',
+      builder: (context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          GridView.count(
+            crossAxisCount: 5,
+            mainAxisSpacing: 8,
+            crossAxisSpacing: 8,
+            childAspectRatio: 1.05,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            children: [
+              for (var place = 1; place <= teams.length; place++)
+                _positionTile(context, place, holders[place], team),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            entry.placement == null
+                ? 'Picking a taken position clears it from the other team.'
+                : 'Picking a taken position swaps the two teams.',
+            style: AppText.small,
+          ),
+          if (entry.placement != null)
+            TextButton(
+              onPressed: () => Navigator.pop(context, 0),
+              child: const Text('Clear position'),
+            ),
+        ],
+      ),
+    );
+    if (picked == null || !mounted) return;
+    final other = holders[picked];
+    if (other != null && other.id != team.id) {
+      _entries[other.id]!.placement = entry.placement;
+    }
+    entry.placement = picked == 0 ? null : picked;
+    _changed();
+  }
+
+  Widget _positionTile(BuildContext context, int place, Team? holder, Team team) {
+    final mine = holder?.id == team.id;
+    return SelectTile(
+      selected: mine,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      semanticLabel:
+          holder == null ? 'Position $place' : 'Position $place, ${holder.name}',
+      onTap: () => Navigator.pop(context, place),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            '$place',
+            textAlign: TextAlign.center,
+            style: AppText.number.copyWith(
+              color: mine
+                  ? AppColors.onAccent
+                  : holder == null
+                      ? AppColors.text
+                      : AppColors.muted,
+            ),
+          ),
+          if (holder != null)
+            Text(
+              holder.name,
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppText.small.copyWith(
+                fontSize: 11,
+                color: mine ? AppColors.onAccent : AppColors.muted,
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final viewModel = Provider.of<TournamentViewModel>(context);
-    final tournament = viewModel.activeTournament;
-
+    final tournament = context.watch<TournamentViewModel>().activeTournament;
     if (tournament == null) {
       return const Scaffold(
-        body: Center(child: Text('No active tournament loaded.')),
+        body: Center(child: Text('No tournament is open.')),
       );
     }
+    final teams = tournament
+        .teamsInMatch(_match)
+        .where((t) => _entries.containsKey(t.id))
+        .toList();
+    final placed = teams.where((t) => _entries[t.id]!.placement != null).length;
+    final groups =
+        tournament.hasGroups ? tournament.matchAt(_match)?.playingGroups : null;
 
-    // Determine active match and filter teams by playing groups if it is a group fixture
-    final match = tournament.matches.firstWhere(
-      (m) => m.matchNumber == _selectedMatchNumber,
-      orElse: () => Match(matchNumber: _selectedMatchNumber, results: []),
-    );
-    final playingGroups = match.playingGroups;
-    final List<Team> filteredTeams = (tournament.format == 'group_fixtures' && playingGroups != null)
-        ? tournament.teams.where((team) => playingGroups.contains(team.group)).toList()
-        : tournament.teams;
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('MATCH RESULTS'),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.check, color: AppTheme.accentGold),
-            tooltip: 'Save Results',
-            onPressed: () => _saveResults(viewModel, filteredTeams),
-          ),
-        ],
-      ),
-      body: Center(
-        child: Container(
-          constraints: const BoxConstraints(maxWidth: 600),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-          // Match Selector bar
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            color: AppTheme.surface,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    return PopScope(
+      canPop: !_dirty,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        final navigator = Navigator.of(context);
+        if (await _resolveUnsaved() && mounted) {
+          setState(() => _dirty = false);
+          // canPop updates on the next frame.
+          WidgetsBinding.instance.addPostFrameCallback((_) => navigator.pop());
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Enter results')),
+        body: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 600),
+            child: Column(
               children: [
-                Text(
-                  'SELECT MATCH',
-                  style: GoogleFonts.bebasNeue(
-                    fontSize: 18,
-                    letterSpacing: 1.2,
-                    color: AppTheme.accentGold,
+                _buildMatchPicker(tournament),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          [
+                            if (groups != null) groups.join(' vs '),
+                            '$placed of ${teams.length} placed',
+                          ].join('\n'),
+                          style: AppText.small.copyWith(
+                            color: placed == teams.length
+                                ? AppColors.success
+                                : AppColors.muted,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      OutlinedButton.icon(
+                        onPressed:
+                            teams.isEmpty ? null : () => _tapInOrder(teams),
+                        icon: const Icon(Icons.format_list_numbered, size: 20),
+                        label: const Text('Tap finishing order'),
+                      ),
+                    ],
                   ),
                 ),
-                DropdownButton<int>(
-                  value: _selectedMatchNumber,
-                  dropdownColor: AppTheme.surfaceCard,
-                  style: theme.textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.bold),
-                  underline: Container(height: 1.5, color: AppTheme.accentGold),
-                  onChanged: (val) {
-                    if (val != null) {
-                      setState(() {
-                        _selectedMatchNumber = val;
-                        _loadMatchResults();
-                      });
-                    }
-                  },
-                  items: List.generate(tournament.numberOfMatches, (index) => index + 1).map((mNum) {
-                    final m = tournament.matches.firstWhere(
-                      (matchItem) => matchItem.matchNumber == mNum,
-                      orElse: () => Match(matchNumber: mNum, results: []),
-                    );
-                    final groupsText = (tournament.format == 'group_fixtures' && m.playingGroups != null)
-                        ? ' (${m.playingGroups!.join(' vs ')})'
-                        : '';
-                    return DropdownMenuItem<int>(
-                      value: mNum,
-                      child: Text('MATCH #$mNum$groupsText'),
-                    );
-                  }).toList(),
+                Expanded(
+                  child: teams.isEmpty
+                      ? const Center(
+                          child: Padding(
+                            padding: EdgeInsets.all(32),
+                            child: Text(
+                              'No teams in these groups yet. Assign teams first.',
+                              textAlign: TextAlign.center,
+                              style: AppText.body,
+                            ),
+                          ),
+                        )
+                      : ListView.separated(
+                          key: ValueKey(_match),
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                          itemCount: teams.length,
+                          separatorBuilder: (_, _) => const SizedBox(height: 8),
+                          itemBuilder: (_, i) =>
+                              _buildTeam(tournament, teams, teams[i]),
+                        ),
                 ),
               ],
             ),
           ),
-
-          // Main data entry list
-          Expanded(
-            child: Form(
-              key: _formKey,
-              child: ListView.builder(
-                padding: const EdgeInsets.all(12),
-                itemCount: filteredTeams.length,
-                itemBuilder: (context, index) {
-                  final team = filteredTeams[index];
-                  return _buildTeamInputRow(context, filteredTeams.length, team, index + 1);
-                },
-              ),
-            ),
-          ),
-
-          // Bottom Action Button
-          Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: ElevatedButton(
-              onPressed: () => _saveResults(viewModel, filteredTeams),
-              style: ElevatedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 16),
-              ),
-              child: Text('SAVE MATCH $_selectedMatchNumber RESULTS'),
-            ),
-          ),
-            ],
+        ),
+        bottomNavigationBar: BottomActions(
+          child: FilledButton(
+            onPressed: teams.isEmpty ? null : _saveAndShow,
+            child: const Text('Save and see table'),
           ),
         ),
       ),
     );
   }
 
-  Widget _buildTeamInputRow(BuildContext context, int totalActiveTeams, Team team, int displayIndex) {
-    final theme = Theme.of(context);
-    final tournament = Provider.of<TournamentViewModel>(context, listen: false).activeTournament!;
-
-    return Card(
-      margin: const EdgeInsets.only(bottom: 12),
-      clipBehavior: Clip.antiAlias,
-      child: Container(
-        decoration: const BoxDecoration(gradient: AppTheme.darkCardGradient),
-        padding: const EdgeInsets.all(12.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                // Team index indicator
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: AppTheme.dividerColor,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Text(
-                    '$displayIndex',
-                    style: GoogleFonts.bebasNeue(fontSize: 12, color: AppTheme.textSecondary),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    team.name.toUpperCase(),
-                    style: GoogleFonts.bebasNeue(
-                      fontSize: 18,
-                      letterSpacing: 1,
-                      color: AppTheme.textPrimary,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                if (team.group != null) ...[
-                  const SizedBox(width: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: AppTheme.neonBlue.withOpacity(0.15),
-                      border: Border.all(color: AppTheme.neonBlue, width: 0.5),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Text(
-                      'GROUP ${team.group}',
-                      style: GoogleFonts.bebasNeue(fontSize: 10, color: AppTheme.neonBlue, letterSpacing: 0.5),
-                    ),
-                  ),
-                ]
-              ],
+  Widget _buildMatchPicker(Tournament tournament) {
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.fromLTRB(16, 6, 8, 10),
+      child: Row(
+        children: [
+          for (final number in tournament.matchNumbers)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: StartInView(
+                enabled: number == _match,
+                child: _matchTile(tournament, number),
+              ),
             ),
-            const SizedBox(height: 12),
+        ],
+      ),
+    );
+  }
+
+  Widget _matchTile(Tournament tournament, int number) {
+    final selected = number == _match;
+    final done = tournament.isPlayed(number);
+    return SelectTile(
+      selected: selected,
+      onTap: () => _switchTo(number),
+      semanticLabel: 'Match $number${done ? ', saved' : ''}',
+      child: Row(
+        children: [
+          Text('Match $number'),
+          if (done) ...[
+            const SizedBox(width: 6),
+            Icon(
+              Icons.check,
+              size: 16,
+              color: selected ? AppColors.onAccent : AppColors.success,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTeam(Tournament tournament, List<Team> teams, Team team) {
+    final entry = _entries[team.id]!;
+    final game = GameInfo.of(tournament.gameCategory);
+    final placement = entry.placement;
+
+    return Panel(
+      cut: 10,
+      padding: const EdgeInsets.all(10),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Semantics(
+                button: true,
+                label: placement == null
+                    ? 'Set position for ${team.name}'
+                    : '${team.name} finished $placement. Change position',
+                excludeSemantics: true,
+                child: Material(
+                  color: placement == null
+                      ? AppColors.raised
+                      : placement == 1
+                          ? AppColors.accent
+                          : AppColors.line,
+                  shape: cutCorner(
+                    8,
+                    color: placement == null ? AppColors.muted : null,
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () => _pickPosition(teams, team),
+                    child: SizedBox.square(
+                      dimension: 50,
+                      child: Center(
+                        child: Text(
+                          placement == null ? 'Pos.' : '$placement',
+                          style: placement == null
+                              ? AppText.small.copyWith(color: AppColors.text)
+                              : AppText.number.copyWith(
+                                  fontSize: 26,
+                                  color: placement == 1
+                                      ? AppColors.onAccent
+                                      : AppColors.text,
+                                ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      team.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppText.name.copyWith(height: 1),
+                    ),
+                    Text(
+                      '${_points(tournament.pointSystem, entry)} pts',
+                      style: AppText.small,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 4),
+              Column(
+                children: [
+                  Text(game.killsLabel, style: AppText.small.copyWith(fontSize: 12)),
+                  const SizedBox(height: 2),
+                  CountField(
+                    controller: entry.kills,
+                    label: '${game.killsLabel} for ${team.name}',
+                    buttonSize: 40,
+                    onChanged: (_) => _changed(),
+                  ),
+                ],
+              ),
+              IconButton(
+                icon: Icon(
+                  entry.expanded ? Icons.expand_less : Icons.expand_more,
+                ),
+                color: AppColors.muted,
+                tooltip: 'Bonus and penalty',
+                constraints: const BoxConstraints.tightFor(width: 36, height: 48),
+                padding: EdgeInsets.zero,
+                onPressed: () =>
+                    setState(() => entry.expanded = !entry.expanded),
+              ),
+            ],
+          ),
+          if (entry.expanded) ...[
+            const SizedBox(height: 10),
             Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Rank Dropdown Selector
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'PLACEMENT',
-                        style: theme.textTheme.bodyMedium?.copyWith(fontSize: 10, fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 4),
-                      DropdownButtonFormField<int?>(
-                        value: _selectedPlacements[team.id],
-                        dropdownColor: AppTheme.surfaceCard,
-                        style: theme.textTheme.bodyLarge?.copyWith(fontSize: 14),
-                        decoration: const InputDecoration(
-                          contentPadding: EdgeInsets.symmetric(vertical: 4, horizontal: 8),
+                for (final (label, controller) in [
+                  ('Bonus', entry.bonus),
+                  ('Penalty', entry.penalty),
+                ])
+                  Expanded(
+                    child: Column(
+                      children: [
+                        Text(
+                          '$label points',
+                          style: AppText.small.copyWith(fontSize: 12),
                         ),
-                        items: [
-                          const DropdownMenuItem<int?>(
-                            value: null,
-                            child: Text('-', style: TextStyle(color: AppTheme.textSecondary)),
-                          ),
-                          ...List.generate(totalActiveTeams, (i) {
-                            final rank = i + 1;
-                            return DropdownMenuItem<int?>(
-                              value: rank,
-                              child: Text('#$rank'),
-                            );
-                          }),
-                        ],
-                        onChanged: (val) {
-                          setState(() {
-                            _selectedPlacements[team.id] = val;
-                          });
-                        },
-                        validator: (val) {
-                          if (val != null && val > 0) {
-                            final count = _selectedPlacements.values.where((v) => v == val).length;
-                            if (count > 1) {
-                              return 'Dup';
-                            }
-                          }
-                          return null;
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-
-                // Finishes Input
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        tournament.gameCategory == 'bgmi'
-                            ? 'FINISHES'
-                            : tournament.gameCategory == 'freefire'
-                                ? 'ELIMS'
-                                : 'KILLS',
-                        style: theme.textTheme.bodyMedium?.copyWith(fontSize: 10, fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 4),
-                      TextFormField(
-                        controller: _finishesControllers[team.id],
-                        keyboardType: TextInputType.number,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(fontSize: 14),
-                        decoration: const InputDecoration(
-                          hintText: '0',
-                          contentPadding: EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+                        const SizedBox(height: 2),
+                        CountField(
+                          controller: controller,
+                          label: '$label points for ${team.name}',
+                          onChanged: (_) => _changed(),
                         ),
-                        validator: (value) {
-                          if (value == null || value.isEmpty) return null;
-                          final f = int.tryParse(value);
-                          if (f == null || f < 0) {
-                            return 'Invalid';
-                          }
-                          return null;
-                        },
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-
-                // Bonus Points
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'BONUS PTS',
-                        style: theme.textTheme.bodyMedium?.copyWith(fontSize: 10, fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 4),
-                      TextFormField(
-                        controller: _bonusControllers[team.id],
-                        keyboardType: TextInputType.number,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(fontSize: 14),
-                        decoration: const InputDecoration(
-                          hintText: '0',
-                          contentPadding: EdgeInsets.symmetric(vertical: 8, horizontal: 4),
-                        ),
-                        validator: (value) {
-                          if (value == null || value.isEmpty) return null;
-                          final b = int.tryParse(value);
-                          if (b == null || b < 0) {
-                            return 'Invalid';
-                          }
-                          return null;
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-
-                // Penalty Points
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'PENALTY PTS',
-                        style: theme.textTheme.bodyMedium?.copyWith(fontSize: 10, fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 4),
-                      TextFormField(
-                        controller: _penaltyControllers[team.id],
-                        keyboardType: TextInputType.number,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(fontSize: 14),
-                        decoration: const InputDecoration(
-                          hintText: '0',
-                          contentPadding: EdgeInsets.symmetric(vertical: 8, horizontal: 4),
-                        ),
-                        validator: (value) {
-                          if (value == null || value.isEmpty) return null;
-                          final p = int.tryParse(value);
-                          if (p == null || p < 0) {
-                            return 'Invalid';
-                          }
-                          return null;
-                        },
-                      ),
-                    ],
-                  ),
-                ),
               ],
             ),
           ],
-        ),
+        ],
       ),
     );
-  }
-
-  void _saveResults(TournamentViewModel viewModel, List<Team> filteredTeams) {
-    if (_formKey.currentState?.validate() ?? false) {
-      final List<MatchResult> results = [];
-      final tournament = viewModel.activeTournament;
-      if (tournament == null) return;
-
-      for (var team in tournament.teams) {
-        final isPlaying = filteredTeams.any((t) => t.id == team.id);
-        if (isPlaying) {
-          final placement = _selectedPlacements[team.id] ?? 0;
-          final finishesText = _finishesControllers[team.id]?.text.trim() ?? '';
-          final bonusText = _bonusControllers[team.id]?.text.trim() ?? '';
-          final penaltyText = _penaltyControllers[team.id]?.text.trim() ?? '';
-
-          final finishes = finishesText.isEmpty ? 0 : int.parse(finishesText);
-          final bonus = bonusText.isEmpty ? 0 : int.parse(bonusText);
-          final penalty = penaltyText.isEmpty ? 0 : int.parse(penaltyText);
-
-          results.add(MatchResult(
-            teamId: team.id,
-            placement: placement,
-            finishes: finishes,
-            bonusPoints: bonus,
-            penaltyPoints: penalty,
-          ));
-        } else {
-          // Carry over or save empty results for non-participating teams
-          results.add(MatchResult(
-            teamId: team.id,
-            placement: 0,
-            finishes: 0,
-            bonusPoints: 0,
-            penaltyPoints: 0,
-          ));
-        }
-      }
-
-      viewModel.updateMatchResults(_selectedMatchNumber, results);
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Match $_selectedMatchNumber results saved successfully!'),
-          backgroundColor: AppTheme.accentGold,
-          duration: const Duration(seconds: 2),
-        ),
-      );
-
-      Navigator.pop(context);
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Error: Please resolve duplicate placements before saving.'),
-          backgroundColor: Colors.redAccent,
-        ),
-      );
-    }
   }
 }

@@ -1,929 +1,551 @@
 import 'dart:io';
-import 'package:flutter/material.dart';
-import 'package:provider/provider.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:screenshot/screenshot.dart';
-import 'package:share_plus/share_plus.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:uuid/uuid.dart';
-import 'team_management_screen.dart';
-import '../../viewmodels/tournament_viewmodel.dart';
-import '../../theme/theme.dart';
-import '../../data/models.dart';
-import '../../data/ad_service.dart';
+import 'dart:ui' as ui;
 
-enum ActiveTemplate { classicGold, bgmiTheme, neonDark, minimalLight }
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:provider/provider.dart';
+import 'package:share_plus/share_plus.dart';
+import '../../data/ad_service.dart';
+import '../../data/brand.dart';
+import '../../data/game_info.dart';
+import '../../data/models.dart';
+import '../../data/pro_service.dart';
+import '../../theme/theme.dart';
+import '../../viewmodels/tournament_viewmodel.dart';
+import '../../widgets/ui_kit.dart';
+import '../brand_screen.dart';
+import '../pro_screen.dart';
+import '../templates/board_data.dart';
+import '../templates/board_parts.dart';
+import '../templates/board_template.dart';
+import 'team_management_screen.dart';
 
 class ResultTableScreen extends StatefulWidget {
-  const ResultTableScreen({super.key});
+  /// Match to show first. Overall standings when null.
+  final int? initialMatch;
+  const ResultTableScreen({super.key, this.initialMatch});
 
   @override
   State<ResultTableScreen> createState() => _ResultTableScreenState();
 }
 
 class _ResultTableScreenState extends State<ResultTableScreen> {
-  final ScreenshotController _screenshotController = ScreenshotController();
-  ActiveTemplate _selectedTemplate = ActiveTemplate.classicGold;
-  int? _selectedMatchNumber; // null means Overall Standings
-  bool _isSharing = false;
+  static const _thumbWidth = 84.0;
+  static const _thumbHeight = 112.0;
+
+  final _boardKey = GlobalKey();
+  final _shareKey = GlobalKey();
+  late BoardTemplate _template;
+  late final ScrollController _templateScroll;
+  late int? _match = widget.initialMatch; // null shows overall standings
+  bool _sharing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _template = BoardTemplate.byId(
+      context.read<TournamentViewModel>().lastTemplateId,
+    );
+    if (!_template.isFree && !context.read<ProService>().isPro) {
+      _template = BoardTemplate.all.first;
+    }
+    final index = BoardTemplate.all.indexOf(_template);
+    _templateScroll = ScrollController(
+      initialScrollOffset: index < 3 ? 0 : (index - 1) * (_thumbWidth + 10),
+    );
+    // Sharing ends in an interstitial, so this is the moment to load one.
+    AdService.preloadInterstitial();
+  }
+
+  @override
+  void dispose() {
+    _templateScroll.dispose();
+    super.dispose();
+  }
+
+  void _selectTemplate(BoardTemplate template) {
+    setState(() => _template = template);
+    context.read<TournamentViewModel>().rememberTemplate(template.id);
+  }
 
   @override
   Widget build(BuildContext context) {
-    final viewModel = Provider.of<TournamentViewModel>(context);
+    final viewModel = context.watch<TournamentViewModel>();
     final tournament = viewModel.activeTournament;
-
     if (tournament == null) {
       return const Scaffold(
-        body: Center(child: Text('No active tournament loaded.')),
+        body: Center(child: Text('No tournament is open.')),
       );
     }
 
-    final leaderboard = viewModel.calculateLeaderboard(matchNumber: _selectedMatchNumber);
+    final overall = viewModel.leaderboardFor(tournament);
+    final data = BoardData.from(
+      tournament,
+      _match == null
+          ? overall
+          : viewModel.leaderboardFor(tournament, matchNumber: _match),
+      matchNumber: _match,
+      qualified: _match == null
+          ? viewModel.qualifiedTeamIds(tournament, overall)
+          : const {},
+    );
+
+    final isPro = context.watch<ProService>().isPro;
+    final locked = !_template.isFree && !isPro;
+
+    void openPro() => Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ProScreen(preview: data, wanted: _template),
+      ),
+    );
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('RESULT TABLE'),
+        title: const Text('Results'),
+        actions: [
+          TextButton.icon(
+            onPressed: isPro
+                ? () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const BrandScreen()),
+                  )
+                : openPro,
+            icon: const Icon(Icons.add_photo_alternate_outlined, size: 20),
+            label: const Text('Your brand'),
+          ),
+        ],
       ),
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Scope & Match Selector Row
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            color: AppTheme.surfaceCard,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  'PREVIEW SCOPE:',
-                  style: GoogleFonts.bebasNeue(
-                    fontSize: 16,
-                    letterSpacing: 1,
-                    color: AppTheme.accentGold,
-                  ),
-                ),
-                DropdownButton<int?>(
-                  value: _selectedMatchNumber,
-                  dropdownColor: AppTheme.surfaceCard,
-                  style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                        fontWeight: FontWeight.bold,
-                        color: AppTheme.textPrimary,
-                      ),
-                  underline: Container(height: 1.5, color: AppTheme.accentGold),
-                  onChanged: (val) {
-                    setState(() {
-                      _selectedMatchNumber = val;
-                    });
-                  },
-                  items: [
-                    const DropdownMenuItem<int?>(
-                      value: null,
-                      child: Text('OVERALL STANDINGS'),
-                    ),
-                    ...List.generate(tournament.numberOfMatches, (index) {
-                      final mNum = index + 1;
-                      return DropdownMenuItem<int?>(
-                        value: mNum,
-                        child: Text('MATCH #$mNum STATS'),
-                      );
-                    }),
-                  ],
-                ),
-              ],
-            ),
-          ),
-
-          // Template Selector
-          Container(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            color: AppTheme.surface,
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Row(
-                children: [
-                  _buildTemplateChip(ActiveTemplate.classicGold, 'CLASSIC GOLD'),
-                  const SizedBox(width: 8),
-                  _buildTemplateChip(ActiveTemplate.bgmiTheme, 'BGMI BLUE'),
-                  const SizedBox(width: 8),
-                  _buildTemplateChip(ActiveTemplate.neonDark, 'NEON PURPLE'),
-                  const SizedBox(width: 8),
-                  _buildTemplateChip(ActiveTemplate.minimalLight, 'MINIMAL LIGHT'),
-                ],
-              ),
-            ),
-          ),
-
-          // Scrollable Preview area
+          _buildScopePicker(tournament),
           Expanded(
             child: SingleChildScrollView(
-              padding: const EdgeInsets.all(16),
+              key: ValueKey((_match, _template.id)),
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
               child: Center(
-                child: Container(
-                  constraints: const BoxConstraints(maxWidth: 600),
-                  child: Screenshot(
-                    controller: _screenshotController,
-                    child: _buildLeaderboardTable(tournament, leaderboard),
-                  ),
-                ),
-              ),
-            ),
-          ),
-
-          // Share Footer
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: const BoxDecoration(
-              color: AppTheme.surface,
-              border: Border(top: BorderSide(color: AppTheme.dividerColor)),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: ElevatedButton.icon(
-                        onPressed: _isSharing ? null : () => _exportAndShare(tournament.name),
-                        style: ElevatedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 16),
-                          backgroundColor: AppTheme.accentGold,
-                          foregroundColor: AppTheme.background,
-                        ),
-                        icon: _isSharing
-                            ? const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(strokeWidth: 2, color: AppTheme.background),
-                              )
-                            : const Icon(Icons.share, size: 20),
-                        label: Text(_isSharing ? 'GENERATING IMAGE...' : 'SHARE RESULT TABLE'),
-                      ),
-                    ),
-                  ],
-                ),
-                if (tournament.format == 'group_fixtures' && _selectedMatchNumber == null) ...[
-                  const SizedBox(height: 10),
-                  ElevatedButton.icon(
-                    onPressed: () => _generateNextRound(context, viewModel, tournament, leaderboard),
-                    style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      backgroundColor: AppTheme.neonBlue,
-                      foregroundColor: AppTheme.background,
-                    ),
-                    icon: const Icon(Icons.next_plan_outlined, size: 20),
-                    label: const Text('GENERATE NEXT ROUND TOURNAMENT'),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ],
-      ),
-      bottomNavigationBar: AdService.getBannerAdWidget(),
-    );
-  }
-
-  Widget _buildTemplateChip(ActiveTemplate template, String label) {
-    final isSelected = _selectedTemplate == template;
-    return InkWell(
-      onTap: () {
-        setState(() {
-          _selectedTemplate = template;
-        });
-      },
-      borderRadius: BorderRadius.circular(20),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        decoration: BoxDecoration(
-          color: isSelected ? AppTheme.accentGold : AppTheme.surfaceCard,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(
-            color: isSelected ? AppTheme.accentGold : AppTheme.dividerColor,
-          ),
-        ),
-        child: Text(
-          label,
-          style: GoogleFonts.bebasNeue(
-            fontSize: 14,
-            letterSpacing: 1,
-            color: isSelected ? AppTheme.background : AppTheme.textPrimary,
-          ),
-        ),
-      ),
-    );
-  }
-
-  // --- Templates Configurations ---
-
-  Color _getBgColor() {
-    switch (_selectedTemplate) {
-      case ActiveTemplate.classicGold:
-        return const Color(0xFF0F1015);
-      case ActiveTemplate.bgmiTheme:
-        return const Color(0xFF0B1424);
-      case ActiveTemplate.neonDark:
-        return const Color(0xFF050014);
-      case ActiveTemplate.minimalLight:
-        return Colors.white;
-    }
-  }
-
-  BorderSide _getBorderSide() {
-    switch (_selectedTemplate) {
-      case ActiveTemplate.classicGold:
-        return const BorderSide(color: Color(0xFFD4AF37), width: 1.5);
-      case ActiveTemplate.bgmiTheme:
-        return const BorderSide(color: Color(0xFF00E5FF), width: 1.5);
-      case ActiveTemplate.neonDark:
-        return const BorderSide(color: Color(0xFFB5179E), width: 1.5);
-      case ActiveTemplate.minimalLight:
-        return const BorderSide(color: Color(0xFF1E222D), width: 1.5);
-    }
-  }
-
-  TextStyle _getHeaderStyle(double size) {
-    final base = GoogleFonts.bebasNeue(fontSize: size, letterSpacing: 1.5);
-    switch (_selectedTemplate) {
-      case ActiveTemplate.classicGold:
-        return base.copyWith(color: const Color(0xFFD4AF37));
-      case ActiveTemplate.bgmiTheme:
-        return base.copyWith(color: const Color(0xFF00E5FF));
-      case ActiveTemplate.neonDark:
-        return base.copyWith(color: const Color(0xFFF72585));
-      case ActiveTemplate.minimalLight:
-        return base.copyWith(color: const Color(0xFF1E222D));
-    }
-  }
-
-  Color _getTableHeaderBg() {
-    switch (_selectedTemplate) {
-      case ActiveTemplate.classicGold:
-        return const Color(0xFF1A1C23);
-      case ActiveTemplate.bgmiTheme:
-        return const Color(0xFF12243F);
-      case ActiveTemplate.neonDark:
-        return const Color(0xFF180A2B);
-      case ActiveTemplate.minimalLight:
-        return const Color(0xFFF3F4F6);
-    }
-  }
-
-  Color _getRowColor(int index) {
-    if (_selectedTemplate == ActiveTemplate.minimalLight) {
-      return index % 2 == 0 ? Colors.white : const Color(0xFFF9FAFB);
-    }
-    return index % 2 == 0 ? _getBgColor() : _getTableHeaderBg().withOpacity(0.4);
-  }
-
-  Color _getTextColor() {
-    return _selectedTemplate == ActiveTemplate.minimalLight ? Colors.black : Colors.white;
-  }
-
-  Color _getMutedTextColor() {
-    return _selectedTemplate == ActiveTemplate.minimalLight ? Colors.grey[600]! : Colors.grey[400]!;
-  }
-
-  // --- Leaderboard Layout ---
-
-  Widget _buildLeaderboardTable(Tournament tournament, List<TeamStats> leaderboard) {
-    final bgColor = _getBgColor();
-    final border = _getBorderSide();
-    final textColor = _getTextColor();
-    final mutedTextColor = _getMutedTextColor();
-
-    return Container(
-      decoration: BoxDecoration(
-        color: bgColor,
-        border: Border.all(color: border.color, width: border.width),
-        borderRadius: BorderRadius.circular(4),
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 16),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Header section
-          Center(
-            child: Column(
-              children: [
-                Text(
-                  tournament.name.toUpperCase(),
-                  textAlign: TextAlign.center,
-                  style: _getHeaderStyle(36),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  _selectedMatchNumber == null
-                      ? 'OVERALL STANDINGS'
-                      : 'MATCH #$_selectedMatchNumber RESULTS' +
-                          ((tournament.format == 'group_fixtures' &&
-                                  tournament.matches
-                                      .firstWhere((m) => m.matchNumber == _selectedMatchNumber)
-                                      .playingGroups !=
-                                  null)
-                              ? ' (${tournament.matches.firstWhere((m) => m.matchNumber == _selectedMatchNumber).playingGroups!.join(' vs ')})'
-                              : ''),
-                  style: GoogleFonts.bebasNeue(
-                    fontSize: 20,
-                    letterSpacing: 2,
-                    color: textColor.withOpacity(0.8),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: _getTableHeaderBg(),
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Text(
-                    _selectedMatchNumber == null
-                        ? 'TOTAL MATCHES: ${tournament.numberOfMatches}'
-                        : 'SINGLE MATCH SCORES',
-                    style: GoogleFonts.bebasNeue(
-                      fontSize: 14,
-                      color: _selectedTemplate == ActiveTemplate.classicGold
-                          ? const Color(0xFFD4AF37)
-                          : textColor,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 24),
-
-          // Leaderboard Grid Header
-          Container(
-            color: _getTableHeaderBg(),
-            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 25,
-                  child: Text(
-                    'RNK',
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.bebasNeue(color: textColor, fontSize: 13, letterSpacing: 0.5),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'TEAM NAME',
-                    style: GoogleFonts.bebasNeue(color: textColor, fontSize: 13, letterSpacing: 0.5),
-                  ),
-                ),
-                SizedBox(
-                  width: 25,
-                  child: Text(
-                    'M',
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.bebasNeue(color: textColor, fontSize: 13, letterSpacing: 0.5),
-                  ),
-                ),
-                SizedBox(
-                  width: 35,
-                  child: Text(
-                    'PLACE',
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.bebasNeue(color: textColor, fontSize: 13, letterSpacing: 0.5),
-                  ),
-                ),
-                SizedBox(
-                  width: 35,
-                  child: Text(
-                    tournament.gameCategory == 'bgmi'
-                        ? 'FINISH'
-                        : tournament.gameCategory == 'freefire'
-                            ? 'ELIMS'
-                            : 'KILLS',
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.bebasNeue(color: textColor, fontSize: 13, letterSpacing: 0.5),
-                  ),
-                ),
-                SizedBox(
-                  width: 45,
-                  child: Text(
-                    'TOTAL',
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.bebasNeue(
-                      color: _selectedTemplate == ActiveTemplate.classicGold
-                          ? const Color(0xFFD4AF37)
-                          : textColor,
-                      fontSize: 13,
-                      letterSpacing: 0.5,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-           // Team Rows
-          Column(
-            children: List.generate(leaderboard.length, (index) {
-              final stats = leaderboard[index];
-              final isWWCD = stats.wwcdCount > 0;
-              final rowColor = _getRowColor(index);
-              final isQualified = _isTeamQualified(tournament, leaderboard, stats.team.id, stats.team.group);
-
-              return Container(
-                color: rowColor,
-                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
-                child: Row(
-                  children: [
-                    // Rank badge
-                    SizedBox(
-                      width: 25,
-                      child: Center(
-                        child: Text(
-                          '${index + 1}',
-                          style: GoogleFonts.bebasNeue(
-                            fontSize: index < 3 ? 18 : 15,
-                            color: index == 0
-                                ? const Color(0xFFF1C40F)
-                                : index == 1
-                                    ? const Color(0xFFBDC3C7)
-                                    : index == 2
-                                        ? const Color(0xFFE67E22)
-                                        : textColor,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    const SizedBox(width: 4),
-
-                    // Team Logo & Name
-                    Expanded(
-                      child: Row(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: boardWidth),
+                  child: FittedBox(
+                    child: RepaintBoundary(
+                      key: _boardKey,
+                      child: Stack(
                         children: [
-                          Container(
-                            width: 24,
-                            height: 24,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              gradient: stats.team.logoPath == null
-                                  ? AppTheme.getGradientForTeam(stats.team.name)
-                                  : null,
-                            ),
-                            child: stats.team.logoPath != null
-                                ? ClipOval(
-                                    child: Image.file(
-                                      File(stats.team.logoPath!),
-                                      fit: BoxFit.cover,
-                                      errorBuilder: (context, error, stackTrace) =>
-                                          _buildInitials(stats.team.name),
-                                    ),
-                                  )
-                                : _buildInitials(stats.team.name),
+                          _template.build(
+                            data,
+                            brand: isPro ? viewModel.brand : const Brand(),
                           ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Row(
-                              children: [
-                                 Expanded(
-                                   child: Text(
-                                     stats.team.name.toUpperCase(),
-                                     style: GoogleFonts.bebasNeue(
-                                       fontSize: 15,
-                                       letterSpacing: 0.5,
-                                       color: textColor,
-                                     ),
-                                     maxLines: 1,
-                                     overflow: TextOverflow.ellipsis,
-                                   ),
-                                 ),
-                                 if (tournament.format == 'group_fixtures' && stats.team.group != null) ...[
-                                   const SizedBox(width: 4),
-                                   Container(
-                                     padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                                     decoration: BoxDecoration(
-                                       color: AppTheme.neonBlue.withOpacity(0.15),
-                                       border: Border.all(color: AppTheme.neonBlue, width: 0.5),
-                                       borderRadius: BorderRadius.circular(3),
-                                     ),
-                                     child: Text(
-                                       stats.team.group!,
-                                       style: const TextStyle(
-                                         fontSize: 8,
-                                         fontWeight: FontWeight.bold,
-                                         color: AppTheme.neonBlue,
-                                       ),
-                                     ),
-                                   ),
-                                 ],
-                                 if (isQualified) ...[
-                                   const SizedBox(width: 4),
-                                   Container(
-                                     padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                                     decoration: BoxDecoration(
-                                       color: Colors.green.withOpacity(0.15),
-                                       border: Border.all(color: Colors.green, width: 0.5),
-                                       borderRadius: BorderRadius.circular(3),
-                                     ),
-                                     child: const Text(
-                                       'Q',
-                                       style: TextStyle(
-                                         fontSize: 8,
-                                         fontWeight: FontWeight.bold,
-                                         color: Colors.green,
-                                       ),
-                                     ),
-                                   ),
-                                 ],
-                                 if (isWWCD) ...[
-                                   const SizedBox(width: 4),
-                                   _buildWWCDIndicator(tournament, stats.wwcdCount),
-                                 ],
-                              ],
-                            ),
-                          ),
+                          if (locked)
+                            const Positioned.fill(child: _PreviewMark()),
                         ],
                       ),
                     ),
-
-                    // Matches Played / count
-                    SizedBox(
-                      width: 25,
-                      child: Text(
-                        '${stats.matchesPlayed}',
-                        textAlign: TextAlign.center,
-                        style: GoogleFonts.poppins(color: mutedTextColor, fontSize: 13, fontWeight: FontWeight.bold),
-                      ),
-                    ),
-
-                    // Placement Points
-                    SizedBox(
-                      width: 35,
-                      child: Text(
-                        '${stats.placementPoints}',
-                        textAlign: TextAlign.center,
-                        style: GoogleFonts.poppins(color: mutedTextColor, fontSize: 13),
-                      ),
-                    ),
-
-                    // Finishes Points
-                    SizedBox(
-                      width: 35,
-                      child: Text(
-                        '${stats.finishes}',
-                        textAlign: TextAlign.center,
-                        style: GoogleFonts.poppins(color: mutedTextColor, fontSize: 13),
-                      ),
-                    ),
-
-                    // Total Points
-                    SizedBox(
-                      width: 45,
-                      child: Text(
-                        '${stats.totalPoints}',
-                        textAlign: TextAlign.center,
-                        style: GoogleFonts.poppins(
-                          color: _selectedTemplate == ActiveTemplate.classicGold
-                              ? const Color(0xFFF1C40F)
-                              : _selectedTemplate == ActiveTemplate.bgmiTheme
-                                  ? const Color(0xFF00E5FF)
-                                  : _selectedTemplate == ActiveTemplate.neonDark
-                                      ? const Color(0xFFF72585)
-                                      : textColor,
-                          fontSize: 14,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              );
-            }),
-          ),
-          const SizedBox(height: 16),
-          // Footer watermark / credit
-          Center(
-            child: Text(
-              'GENERATED VIA ESPORTS RESULT MAKER',
-              style: GoogleFonts.bebasNeue(
-                fontSize: 10,
-                letterSpacing: 1.5,
-                color: mutedTextColor.withOpacity(0.5),
               ),
             ),
           ),
+          _buildTemplatePicker(data, isPro),
+        ],
+      ),
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          BottomActions(
+            safeArea: false,
+            child: Row(
+              children: [
+                if (tournament.hasGroups && _match == null) ...[
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () =>
+                          _startNextRound(viewModel, tournament, overall),
+                      child: const Text('Next round'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                ],
+                Expanded(
+                  child: locked
+                      ? FilledButton.icon(
+                          onPressed: openPro,
+                          icon: const Icon(Icons.lock_open, size: 20),
+                          label: const Text('Unlock with Pro'),
+                        )
+                      : FilledButton.icon(
+                          key: _shareKey,
+                          onPressed: _sharing ? null : () => _share(tournament),
+                          icon: _sharing
+                              ? const SizedBox.square(
+                                  dimension: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.ios_share, size: 20),
+                          label: Text(
+                            _sharing ? 'Preparing image' : 'Share table',
+                          ),
+                        ),
+                ),
+              ],
+            ),
+          ),
+          const SafeArea(top: false, child: BannerAdSlot()),
         ],
       ),
     );
   }
 
-  Widget _buildInitials(String name) {
-    final initials = name.trim().split(' ').map((e) => e.isNotEmpty ? e[0] : '').join();
-    final displayText = initials.length > 2
-        ? initials.substring(0, 2).toUpperCase()
-        : initials.toUpperCase();
-    return Center(
-      child: Text(
-        displayText.isEmpty ? 'T' : displayText,
-        style: GoogleFonts.bebasNeue(
-          fontSize: 11,
-          color: Colors.white,
+  Widget _buildScopePicker(Tournament tournament) {
+    final played = tournament.matchNumbers.where(tournament.isPlayed);
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.fromLTRB(16, 4, 8, 12),
+      child: Row(
+        children: [
+          for (final match in [null, ...played])
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: SelectTile(
+                selected: _match == match,
+                onTap: () => setState(() => _match = match),
+                child: Text(match == null ? 'Overall' : 'Match $match'),
+              ),
+            ),
+          if (played.isEmpty)
+            const Text('Enter a match to fill the table', style: AppText.small),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTemplatePicker(BoardData data, bool isPro) {
+    final preview = data.preview(12);
+    return Container(
+      height: _thumbHeight + 46,
+      decoration: const BoxDecoration(
+        color: AppColors.surface,
+        border: Border(top: BorderSide(color: AppColors.line)),
+      ),
+      child: ListView.separated(
+        controller: _templateScroll,
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+        itemCount: BoardTemplate.all.length,
+        separatorBuilder: (_, _) => const SizedBox(width: 10),
+        itemBuilder: (_, i) {
+          final template = BoardTemplate.all[i];
+          final selected = template.id == _template.id;
+          final locked = !template.isFree && !isPro;
+          return Semantics(
+            button: true,
+            selected: selected,
+            label: '${template.name} template${locked ? ', needs Pro' : ''}',
+            excludeSemantics: true,
+            child: GestureDetector(
+              onTap: () => _selectTemplate(template),
+              child: Column(
+                children: [
+                  Container(
+                    width: _thumbWidth,
+                    height: _thumbHeight,
+                    foregroundDecoration: BoxDecoration(
+                      border: Border.all(
+                        color: selected ? AppColors.accent : AppColors.line,
+                        width: selected ? 3 : 1,
+                      ),
+                    ),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        ClipRect(
+                          child: RepaintBoundary(
+                            child: FittedBox(
+                              fit: BoxFit.cover,
+                              alignment: Alignment.topCenter,
+                              child: template.build(preview),
+                            ),
+                          ),
+                        ),
+                        if (locked)
+                          const Positioned(
+                            right: 5,
+                            bottom: 5,
+                            child: CircleAvatar(
+                              radius: 11,
+                              backgroundColor: AppColors.accent,
+                              child: Icon(
+                                Icons.lock,
+                                size: 13,
+                                color: AppColors.onAccent,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    template.name,
+                    style: AppText.small.copyWith(
+                      fontSize: 12,
+                      color: selected ? AppColors.accent : AppColors.muted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  // --- Share ---
+
+  Future<void> _share(Tournament tournament) async {
+    setState(() => _sharing = true);
+    try {
+      final file = await _renderImage(tournament);
+      if (!mounted) return;
+      AdService.showInterstitial(() => _openShareSheet(tournament, file));
+    } catch (_) {
+      _shareFailed();
+    }
+  }
+
+  Future<File> _renderImage(Tournament tournament) async {
+    final board =
+        _boardKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    // The board keeps its own size inside the FittedBox, so this exports at
+    // 1620 px wide on any phone. Very long tables use less, because phones
+    // can't draw images taller than about 8000 px.
+    final ratio = (7800 / board.size.height).clamp(0.5, 3.0);
+    final image = await board.toImage(pixelRatio: ratio);
+    final data = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    final bytes = data!.buffer.asUint8List();
+    final directory = await getTemporaryDirectory();
+    final name = tournament.name
+        .replaceAll(RegExp(r'[^a-zA-Z0-9]+'), '_')
+        .toLowerCase();
+    final scope = _match == null ? 'overall' : 'match_$_match';
+    return File('${directory.path}/${name}_$scope.png').writeAsBytes(bytes);
+  }
+
+  Future<void> _openShareSheet(Tournament tournament, File file) async {
+    try {
+      final button = _shareKey.currentContext?.findRenderObject() as RenderBox?;
+      final hashtag = GameInfo.of(tournament.gameCategory).hashtag;
+      await AdService.duringExternalFlow(
+        () => SharePlus.instance.share(
+          ShareParams(
+            files: [XFile(file.path)],
+            text: _match == null
+                ? 'Overall standings for ${tournament.name} $hashtag #Esports'
+                : 'Match $_match results for ${tournament.name} $hashtag #Esports',
+            // iPads anchor the share popover to this.
+            sharePositionOrigin: button == null
+                ? null
+                : button.localToGlobal(Offset.zero) & button.size,
+          ),
+        ),
+      );
+      if (mounted) setState(() => _sharing = false);
+    } catch (_) {
+      _shareFailed();
+    }
+  }
+
+  void _shareFailed() {
+    if (!mounted) return;
+    setState(() => _sharing = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Couldn\'t create the image. Check your free storage and try again.',
         ),
       ),
     );
   }
 
-  Widget _buildWWCDIndicator(Tournament tournament, int count) {
-    final String label = tournament.gameCategory == 'freefire'
-        ? 'BOOYAH'
-        : tournament.gameCategory == 'custom'
-            ? 'WIN'
-            : 'WWCD';
-    final Color badgeColor = tournament.gameCategory == 'freefire'
-        ? const Color(0xFFE67E22)
-        : const Color(0xFFF1C40F);
+  // --- Next round ---
 
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-      decoration: BoxDecoration(
-        color: badgeColor.withOpacity(0.15),
-        border: Border.all(color: badgeColor, width: 0.5),
-        borderRadius: BorderRadius.circular(4),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            tournament.gameCategory == 'freefire' ? Icons.local_fire_department : Icons.emoji_events,
-            size: 8,
-            color: badgeColor,
-          ),
-          const SizedBox(width: 2),
-          Text(
-            count > 1 ? '$label x$count' : label,
-            style: TextStyle(fontSize: 7.5, fontWeight: FontWeight.bold, color: badgeColor),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // --- Export and Share function ---
-
-  void _exportAndShare(String tournamentName) async {
-    setState(() {
-      _isSharing = true;
-    });
-
-    AdService.showInterstitialAd(() async {
-      try {
-        final imageBytes = await _screenshotController.capture(
-          delay: const Duration(milliseconds: 100),
-        );
-
-        if (imageBytes != null) {
-          final directory = await getTemporaryDirectory();
-          final formattedName = tournamentName.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_').toLowerCase();
-          final scopeStr = _selectedMatchNumber == null ? 'overall' : 'match_$_selectedMatchNumber';
-          final path = '${directory.path}/leaderboard_${formattedName}_${scopeStr}_${DateTime.now().millisecondsSinceEpoch}.png';
-          final file = File(path);
-          await file.writeAsBytes(imageBytes);
-
-          // Share the image using share_plus package
-          await Share.shareXFiles(
-            [XFile(path)],
-            text: _selectedMatchNumber == null
-                ? 'Overall standings for $tournamentName #BGMI #Esports'
-                : 'Match #$_selectedMatchNumber results for $tournamentName #BGMI #Esports',
-          );
-        }
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Failed to generate table image: $e'),
-              backgroundColor: Colors.redAccent,
-            ),
-          );
-        }
-      } finally {
-        if (mounted) {
-          setState(() {
-            _isSharing = false;
-          });
-        }
-      }
-    });
-  }
-
-  bool _isTeamQualified(Tournament tournament, List<TeamStats> leaderboard, String teamId, String? groupName) {
-    if (tournament.format != 'group_fixtures' || groupName == null || tournament.qualifyCount == null) {
-      return false;
-    }
-    final groupTeams = leaderboard.where((stats) => stats.team.group == groupName).toList();
-    final index = groupTeams.indexWhere((stats) => stats.team.id == teamId);
-    if (index != -1 && index < tournament.qualifyCount!) {
-      return true;
-    }
-    return false;
-  }
-
-  void _generateNextRound(
-    BuildContext context,
+  void _startNextRound(
     TournamentViewModel viewModel,
     Tournament tournament,
-    List<TeamStats> leaderboard,
+    List<TeamStats> overall,
   ) {
-    final List<Team> qualifiedTeams = [];
-    for (var stats in leaderboard) {
-      if (_isTeamQualified(tournament, leaderboard, stats.team.id, stats.team.group)) {
-        qualifiedTeams.add(Team(
-          id: stats.team.id,
-          name: stats.team.name,
-          logoPath: stats.team.logoPath,
-        ));
-      }
-    }
-
-    if (qualifiedTeams.isEmpty) {
+    final ids = viewModel.qualifiedTeamIds(tournament, overall);
+    final qualified = [
+      for (final s in overall)
+        if (ids.contains(s.team.id)) s.team,
+    ];
+    if (qualified.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('No teams qualified. Make sure groups have teams assigned and qualification count is set.'),
-          backgroundColor: Colors.redAccent,
+        SnackBar(
+          content: Text(
+            tournament.qualifyCount == null
+                ? 'This tournament has no qualification rule.'
+                : 'No teams have qualified yet. Enter at least one match first.',
+          ),
         ),
       );
       return;
     }
+    showAppSheet<void>(
+      context,
+      title: 'Start the next round',
+      builder: (_) =>
+          _NextRoundForm(tournament: tournament, qualified: qualified),
+    );
+  }
+}
 
-    final controller = TextEditingController(text: '${tournament.name} - Next Round');
-    String selectedFormat = 'classic';
-    int matchCount = 5;
+/// Repeated diagonal "PREVIEW" over designs that still need Pro.
+class _PreviewMark extends StatelessWidget {
+  const _PreviewMark();
 
-    showDialog(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          return AlertDialog(
-            backgroundColor: AppTheme.surfaceCard,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: const BorderSide(color: AppTheme.dividerColor),
-            ),
-            title: Text(
-              'GENERATE NEXT ROUND',
-              style: GoogleFonts.bebasNeue(letterSpacing: 1.5, color: AppTheme.accentGold),
-            ),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    'Qualified teams: ${qualifiedTeams.length}',
-                    style: const TextStyle(color: AppTheme.neonBlue, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: controller,
-                    style: const TextStyle(color: AppTheme.textPrimary),
-                    decoration: const InputDecoration(
-                      labelText: 'Tournament Name',
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    'FORMAT',
-                    style: GoogleFonts.bebasNeue(fontSize: 14, color: AppTheme.textPrimary),
-                  ),
-                  const SizedBox(height: 6),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: selectedFormat == 'classic' ? AppTheme.accentGold : AppTheme.surface,
-                            foregroundColor: selectedFormat == 'classic' ? AppTheme.background : AppTheme.textPrimary,
-                          ),
-                          onPressed: () => setDialogState(() => selectedFormat = 'classic'),
-                          child: const Text('CLASSIC'),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: selectedFormat == 'group_fixtures' ? AppTheme.accentGold : AppTheme.surface,
-                            foregroundColor: selectedFormat == 'group_fixtures' ? AppTheme.background : AppTheme.textPrimary,
-                          ),
-                          onPressed: () => setDialogState(() => selectedFormat = 'group_fixtures'),
-                          child: const Text('GROUP STAGE'),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        'Total Matches: $matchCount',
-                        style: const TextStyle(color: AppTheme.textPrimary),
-                      ),
-                      Row(
-                        children: [
-                          IconButton(
-                            icon: const Icon(Icons.remove_circle_outline, color: AppTheme.neonBlue),
-                            onPressed: matchCount > 1 ? () => setDialogState(() => matchCount--) : null,
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.add_circle_outline, color: AppTheme.neonBlue),
-                            onPressed: matchCount < 50 ? () => setDialogState(() => matchCount++) : null,
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                child: const Text('CANCEL', style: TextStyle(color: AppTheme.textSecondary)),
-                onPressed: () => Navigator.pop(context),
-              ),
-              ElevatedButton(
-                child: const Text('GENERATE'),
-                onPressed: () async {
-                  final name = controller.text.trim();
-                  if (name.isEmpty) return;
-
-                  final uuid = const Uuid();
-                  final List<Team> newTeams = qualifiedTeams.map((t) => Team(
-                    id: uuid.v4(),
-                    name: t.name,
-                    logoPath: t.logoPath,
-                  )).toList();
-
-                  final List<String> groupsList = selectedFormat == 'group_fixtures' ? ['Group Alpha', 'Group Beta'] : [];
-                  if (selectedFormat == 'group_fixtures') {
-                    for (int i = 0; i < newTeams.length; i++) {
-                      newTeams[i].group = groupsList[i % groupsList.length];
-                    }
-                  }
-
-                  final List<List<String>> uniquePairs = [];
-                  if (groupsList.isNotEmpty) {
-                    for (int i = 0; i < groupsList.length; i++) {
-                      for (int j = i + 1; j < groupsList.length; j++) {
-                        uniquePairs.add([groupsList[i], groupsList[j]]);
-                      }
-                    }
-                  }
-
-                  final List<Match> matches = List.generate(
-                    matchCount,
-                    (index) {
-                      List<String>? playingGroups;
-                      if (selectedFormat == 'group_fixtures' && uniquePairs.isNotEmpty) {
-                        playingGroups = uniquePairs[index % uniquePairs.length];
-                      }
-                      return Match(
-                        matchNumber: index + 1,
-                        results: [],
-                        playingGroups: playingGroups,
-                      );
-                    },
-                  );
-
-                  await viewModel.createTournament(
-                    name: name,
-                    numberOfMatches: matchCount,
-                    numberOfTeams: newTeams.length,
-                    pointSystem: tournament.pointSystem,
-                    format: selectedFormat,
-                    numberOfGroups: selectedFormat == 'group_fixtures' ? groupsList.length : null,
-                    gameCategory: tournament.gameCategory,
-                    groupNames: selectedFormat == 'group_fixtures' ? groupsList : null,
-                  );
-
-                  viewModel.activeTournament!.teams = newTeams;
-                  viewModel.activeTournament!.matches = matches;
-                  await viewModel.saveActiveTournament();
-
-                  if (context.mounted) {
-                    Navigator.pop(context);
-                    Navigator.pushAndRemoveUntil(
-                      context,
-                      MaterialPageRoute(builder: (_) => const TeamManagementScreen()),
-                      ModalRoute.withName('/'),
-                    );
-                  }
-                },
-              ),
-            ],
-          );
-        }
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: ExcludeSemantics(
+        child: ClipRect(child: CustomPaint(painter: BoardArt(_paint))),
       ),
+    );
+  }
+
+  static void _paint(Canvas canvas, Size size) {
+    TextPainter text(Paint paint) => TextPainter(
+      textDirection: TextDirection.ltr,
+      text: TextSpan(
+        text: 'PREVIEW',
+        style: TextStyle(
+          fontFamily: AppFonts.display,
+          fontWeight: FontWeight.w800,
+          fontSize: 76,
+          letterSpacing: 6,
+          foreground: paint,
+        ),
+      ),
+    )..layout();
+    // Light fill and dark outline, so it shows on any design.
+    final outline = text(
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2
+        ..color = const Color(0x66000000),
+    );
+    final fill = text(Paint()..color = const Color(0x59FFFFFF));
+    for (var y = 200.0; y < size.height; y += 250) {
+      canvas.save();
+      canvas.translate(size.width / 2, y);
+      canvas.rotate(-0.38);
+      final at = Offset(-fill.width / 2, -fill.height / 2);
+      fill.paint(canvas, at);
+      outline.paint(canvas, at);
+      canvas.restore();
+    }
+  }
+}
+
+class _NextRoundForm extends StatefulWidget {
+  final Tournament tournament;
+  final List<Team> qualified;
+  const _NextRoundForm({required this.tournament, required this.qualified});
+
+  @override
+  State<_NextRoundForm> createState() => _NextRoundFormState();
+}
+
+class _NextRoundFormState extends State<_NextRoundForm> {
+  late final _name = TextEditingController(
+    text: '${widget.tournament.name} - Next Round',
+  );
+  final _matches = TextEditingController(text: '5');
+  String _format = 'classic';
+  bool _creating = false;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _matches.dispose();
+    super.dispose();
+  }
+
+  Future<void> _create() async {
+    final name = _name.text.trim();
+    if (name.isEmpty) return;
+    setState(() => _creating = true);
+    await context.read<TournamentViewModel>().createNextRound(
+      from: widget.tournament,
+      qualified: widget.qualified,
+      name: name,
+      numberOfMatches: (int.tryParse(_matches.text) ?? 5).clamp(1, 50),
+      format: _format,
+    );
+    if (!mounted) return;
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const TeamManagementScreen()),
+      (route) => route.isFirst,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          '${widget.qualified.length} qualified teams move on with their names and logos.',
+          style: AppText.body.copyWith(color: AppColors.muted),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _name,
+          style: AppText.body,
+          decoration: const InputDecoration(labelText: 'Tournament name'),
+        ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            for (final (id, label) in const [
+              ('classic', 'One lobby'),
+              ('group_fixtures', 'Two groups'),
+            ]) ...[
+              Expanded(
+                child: SelectTile(
+                  selected: _format == id,
+                  onTap: () => setState(() => _format = id),
+                  child: Text(label, textAlign: TextAlign.center),
+                ),
+              ),
+              if (id == 'classic') const SizedBox(width: 10),
+            ],
+          ],
+        ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            const Expanded(child: Text('Matches', style: AppText.section)),
+            CountField(
+              controller: _matches,
+              label: 'matches',
+              min: 1,
+              max: 50,
+              onChanged: (_) {},
+            ),
+          ],
+        ),
+        const SizedBox(height: 20),
+        FilledButton(
+          onPressed: _creating ? null : _create,
+          child: const Text('Create next round'),
+        ),
+      ],
     );
   }
 }

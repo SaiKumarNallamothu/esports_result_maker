@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
+import '../data/brand.dart';
 import '../data/models.dart';
 import '../data/hive_service.dart';
 
@@ -13,7 +14,46 @@ class TeamStats {
   int totalPoints = 0;
   int wwcdCount = 0;
 
+  /// Bonus minus penalty.
+  int get adjustment => bonusPoints - penaltyPoints;
+
   TeamStats({required this.team});
+}
+
+extension TournamentProgress on Tournament {
+  Match? matchAt(int number) {
+    for (final match in matches) {
+      if (match.matchNumber == number) return match;
+    }
+    return null;
+  }
+
+  /// True once a match has at least one real result in it.
+  bool isPlayed(int number) =>
+      matchAt(number)?.results.any((r) =>
+          r.placement > 0 || r.finishes > 0 || r.bonusPoints > 0 || r.penaltyPoints > 0) ??
+      false;
+
+  List<int> get matchNumbers => List.generate(numberOfMatches, (i) => i + 1);
+  int get playedCount => matchNumbers.where(isPlayed).length;
+  bool get isComplete => playedCount == numberOfMatches;
+
+  /// First match without results, or null when every match is done.
+  int? get nextMatch {
+    for (final n in matchNumbers) {
+      if (!isPlayed(n)) return n;
+    }
+    return null;
+  }
+
+  bool get hasGroups => format == 'group_fixtures';
+
+  /// Teams on the map for [number]: everyone, or only the paired groups.
+  List<Team> teamsInMatch(int number) {
+    final playing = matchAt(number)?.playingGroups;
+    if (!hasGroups || playing == null) return teams;
+    return teams.where((t) => playing.contains(t.group)).toList();
+  }
 }
 
 class TournamentViewModel extends ChangeNotifier {
@@ -40,6 +80,17 @@ class TournamentViewModel extends ChangeNotifier {
 
   void setActiveTournament(Tournament? tournament) {
     _activeTournament = tournament;
+    notifyListeners();
+  }
+
+  String? get lastTemplateId => _hiveService.lastTemplateId;
+
+  void rememberTemplate(String id) => _hiveService.saveLastTemplateId(id);
+
+  Brand get brand => _hiveService.brand;
+
+  Future<void> saveBrand(Brand brand) async {
+    await _hiveService.saveBrand(brand);
     notifyListeners();
   }
 
@@ -133,6 +184,38 @@ class TournamentViewModel extends ChangeNotifier {
     loadTournaments();
   }
 
+  /// Starts a new tournament from [qualified], keeping names, logos, game and
+  /// scoring, and makes it the active one.
+  Future<void> createNextRound({
+    required Tournament from,
+    required List<Team> qualified,
+    required String name,
+    required int numberOfMatches,
+    required String format,
+  }) async {
+    final groups = format == 'group_fixtures' ? ['Group Alpha', 'Group Beta'] : <String>[];
+    await createTournament(
+      name: name,
+      numberOfMatches: numberOfMatches,
+      numberOfTeams: qualified.length,
+      pointSystem: from.pointSystem,
+      format: format,
+      numberOfGroups: groups.isEmpty ? null : groups.length,
+      gameCategory: from.gameCategory,
+      groupNames: groups.isEmpty ? null : groups,
+    );
+    _activeTournament!.teams = [
+      for (int i = 0; i < qualified.length; i++)
+        Team(
+          id: _uuid.v4(),
+          name: qualified[i].name,
+          logoPath: qualified[i].logoPath,
+          group: groups.isEmpty ? null : groups[i % groups.length],
+        ),
+    ];
+    await saveActiveTournament();
+  }
+
   Future<void> saveActiveTournament() async {
     if (_activeTournament != null) {
       await _hiveService.saveTournament(_activeTournament!);
@@ -151,7 +234,7 @@ class TournamentViewModel extends ChangeNotifier {
   Future<void> duplicateTournament(Tournament tournament) async {
     // Deep copy teams
     final copiedTeams = tournament.teams
-        .map((t) => Team(id: _uuid.v4(), name: '${t.name} (Copy)', logoPath: t.logoPath, group: t.group))
+        .map((t) => Team(id: _uuid.v4(), name: t.name, logoPath: t.logoPath, group: t.group))
         .toList();
 
     // Map old team IDs to new team IDs to map match results correctly
@@ -196,6 +279,49 @@ class TournamentViewModel extends ChangeNotifier {
     );
 
     await _hiveService.saveTournament(duplicated);
+    loadTournaments();
+  }
+
+  /// The same teams, groups and scoring with every match empty again, for
+  /// organizers who run the same lobby night after night. Becomes active.
+  Future<void> runAgain(Tournament tournament) async {
+    final day = RegExp(r'^(.*\bday\s*)(\d+)$', caseSensitive: false).firstMatch(tournament.name);
+    final next = Tournament(
+      id: _uuid.v4(),
+      name: day == null
+          ? '${tournament.name} Day 2'
+          : '${day.group(1)}${int.parse(day.group(2)!) + 1}',
+      numberOfMatches: tournament.numberOfMatches,
+      numberOfTeams: tournament.teams.length,
+      teams: [
+        for (final t in tournament.teams)
+          Team(id: _uuid.v4(), name: t.name, logoPath: t.logoPath, group: t.group),
+      ],
+      matches: [
+        for (final m in tournament.matches)
+          Match(
+            matchNumber: m.matchNumber,
+            results: [],
+            playingGroups: m.playingGroups == null ? null : List.of(m.playingGroups!),
+          ),
+      ],
+      pointSystem: tournament.pointSystem,
+      createdAt: DateTime.now(),
+      format: tournament.format,
+      numberOfGroups: tournament.numberOfGroups,
+      gameCategory: tournament.gameCategory,
+      groupNames: tournament.groupNames == null ? null : List.of(tournament.groupNames!),
+      qualifyCount: tournament.qualifyCount,
+      teamsPerMatch: tournament.teamsPerMatch,
+    );
+    await _hiveService.saveTournament(next);
+    _activeTournament = next;
+    loadTournaments();
+  }
+
+  Future<void> renameTournament(Tournament tournament, String name) async {
+    tournament.name = name;
+    await _hiveService.saveTournament(tournament);
     loadTournaments();
   }
 
@@ -257,9 +383,6 @@ class TournamentViewModel extends ChangeNotifier {
 
   void reorderGroups(int oldIndex, int newIndex) {
     if (_activeTournament == null || _activeTournament!.groupNames == null) return;
-    if (newIndex > oldIndex) {
-      newIndex -= 1;
-    }
     final name = _activeTournament!.groupNames!.removeAt(oldIndex);
     _activeTournament!.groupNames!.insert(newIndex, name);
     _regenerateMatchesForGroups();
@@ -316,6 +439,23 @@ class TournamentViewModel extends ChangeNotifier {
     }
   }
 
+  /// Names teams in order. Extra names become new teams; teams past the end of
+  /// the list keep the name they have.
+  void applyTeamNames(List<String> names) {
+    final tournament = _activeTournament;
+    if (tournament == null) return;
+    for (final (i, name) in names.indexed) {
+      if (i < tournament.teams.length) {
+        tournament.teams[i].name = name;
+      } else {
+        tournament.teams.add(Team(id: _uuid.v4(), name: name));
+      }
+    }
+    tournament.numberOfTeams = tournament.teams.length;
+    saveActiveTournament();
+    notifyListeners();
+  }
+
   void updateTeamLogo(String teamId, String? logoPath) {
     if (_activeTournament == null) return;
     final index = _activeTournament!.teams.indexWhere((t) => t.id == teamId);
@@ -328,9 +468,6 @@ class TournamentViewModel extends ChangeNotifier {
 
   void reorderTeams(int oldIndex, int newIndex) {
     if (_activeTournament == null) return;
-    if (newIndex > oldIndex) {
-      newIndex -= 1;
-    }
     final Team item = _activeTournament!.teams.removeAt(oldIndex);
     _activeTournament!.teams.insert(newIndex, item);
     saveActiveTournament();
@@ -368,26 +505,50 @@ class TournamentViewModel extends ChangeNotifier {
 
   // --- Calculations & Leaderboard ---
 
-  List<TeamStats> calculateLeaderboard({int? matchNumber}) {
-    if (_activeTournament == null) return [];
+  /// Teams through to the next round: the top [Tournament.qualifyCount] of
+  /// each group in the overall standings.
+  Set<String> qualifiedTeamIds(Tournament tournament, List<TeamStats> overall) {
+    final limit = tournament.qualifyCount;
+    if (!tournament.hasGroups || limit == null || tournament.playedCount == 0) return {};
+    final perGroup = <String, int>{};
+    final ids = <String>{};
+    for (final stats in overall) {
+      final group = stats.team.group;
+      if (group == null) continue;
+      final taken = perGroup[group] ?? 0;
+      if (taken < limit) {
+        perGroup[group] = taken + 1;
+        ids.add(stats.team.id);
+      }
+    }
+    return ids;
+  }
 
-    final tournament = _activeTournament!;
+  /// Standings for one match, or overall when [matchNumber] is null.
+  List<TeamStats> leaderboardFor(Tournament tournament, {int? matchNumber}) {
     final pointSystem = tournament.pointSystem;
 
-    // Create entry map for fast access
+    // A single match lists only the teams that were in it.
+    final listed = matchNumber == null ? tournament.teams : tournament.teamsInMatch(matchNumber);
     final Map<String, TeamStats> statsMap = {
-      for (var team in tournament.teams) team.id: TeamStats(team: team),
+      for (var team in listed) team.id: TeamStats(team: team),
     };
 
     // Aggregate stats from all matches
     for (var match in tournament.matches) {
-      if (match.results.isEmpty) continue;
+      if (!tournament.isPlayed(match.matchNumber)) continue;
       if (matchNumber != null && match.matchNumber != matchNumber) continue;
 
       for (var result in match.results) {
         final stats = statsMap[result.teamId];
         if (stats != null) {
-          stats.matchesPlayed++;
+          // Teams outside the playing groups are stored with empty results.
+          final satOut = tournament.hasGroups &&
+              match.playingGroups != null &&
+              !match.playingGroups!.contains(stats.team.group) &&
+              result.placement == 0 &&
+              result.finishes == 0;
+          if (!satOut) stats.matchesPlayed++;
           stats.finishes += result.finishes;
           stats.bonusPoints += result.bonusPoints;
           stats.penaltyPoints += result.penaltyPoints;

@@ -1,877 +1,906 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:image_picker/image_picker.dart';
-import '../../viewmodels/tournament_viewmodel.dart';
-import '../../theme/theme.dart';
+import '../../data/logo_picker.dart';
 import '../../data/models.dart';
+import '../../data/team_list.dart';
+import '../../theme/theme.dart';
+import '../../viewmodels/tournament_viewmodel.dart';
+import '../../widgets/ui_kit.dart';
 import 'match_entry_screen.dart';
 import 'result_table_screen.dart';
 
+/// A tournament's home: its matches on top, its teams below.
 class TeamManagementScreen extends StatelessWidget {
   const TeamManagementScreen({super.key});
 
+  static void _open(BuildContext context, Widget screen) =>
+      Navigator.push(context, MaterialPageRoute(builder: (_) => screen));
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final viewModel = Provider.of<TournamentViewModel>(context);
+    final viewModel = context.watch<TournamentViewModel>();
     final tournament = viewModel.activeTournament;
-
     if (tournament == null) {
       return const Scaffold(
-        body: Center(child: Text('No active tournament loaded.')),
+        body: Center(child: Text('No tournament is open.')),
       );
     }
+    final next = tournament.nextMatch;
 
     return Scaffold(
-      appBar: AppBar(
-        title: Text(tournament.name.toUpperCase()),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.analytics_outlined, color: AppTheme.accentGold),
-            tooltip: 'View Leaderboard',
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const ResultTableScreen()),
-              );
-            },
-          ),
-        ],
-      ),
+      appBar: AppBar(title: Text(tournament.name)),
       body: Center(
-        child: Container(
+        child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 600),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                color: AppTheme.surface,
-                child: Row(
-                  children: [
-                    const Icon(Icons.info_outline, size: 16, color: AppTheme.textSecondary),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        tournament.format == 'group_fixtures'
-                            ? 'Manage custom groups. Drag & drop teams or tap badges to move.'
-                            : 'Drag & drop to reorder. Tap name to edit. Tap logo to upload.',
-                        style: theme.textTheme.bodyMedium?.copyWith(fontSize: 12),
-                      ),
-                    ),
-                  ],
+          child: CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(
+                child: _MatchStrip(
+                  tournament: tournament,
+                  onOpen: (match) =>
+                      _open(context, MatchEntryScreen(initialMatch: match)),
                 ),
               ),
+              if (tournament.hasGroups)
+                ..._buildGroups(context, viewModel, tournament)
+              else
+                ..._buildTeams(context, viewModel, tournament),
+              const SliverToBoxAdapter(child: SizedBox(height: 24)),
+            ],
+          ),
+        ),
+      ),
+      bottomNavigationBar: BottomActions(
+        child: Row(
+          children: [
+            Expanded(
+              child: next == null
+                  ? FilledButton(
+                      onPressed: () => _open(context, const ResultTableScreen()),
+                      child: const Text('Share results'),
+                    )
+                  : OutlinedButton(
+                      onPressed: () => _open(context, const ResultTableScreen()),
+                      child: const Text('Results'),
+                    ),
+            ),
+            if (next != null) ...[
+              const SizedBox(width: 10),
               Expanded(
-                child: tournament.format == 'group_fixtures'
-                    ? _buildGroupFixturesView(context, viewModel, tournament)
-                    : _buildClassicView(context, viewModel, tournament),
-              ),
-              Padding(
-                padding: const EdgeInsets.all(16.0),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton(
-                        style: OutlinedButton.styleFrom(
-                          side: const BorderSide(color: AppTheme.dividerColor),
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                        ),
-                        onPressed: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(builder: (_) => const ResultTableScreen()),
-                          );
-                        },
-                        child: Text(
-                          'PREVIEW LEADERBOARD',
-                          style: GoogleFonts.bebasNeue(
-                            fontSize: 16,
-                            letterSpacing: 1.2,
-                            color: AppTheme.textSecondary,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: ElevatedButton(
-                        style: ElevatedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                        ),
-                        onPressed: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(builder: (_) => const MatchEntryScreen()),
-                          );
-                        },
-                        child: const Text('ENTER MATCH RESULTS'),
-                      ),
-                    ),
-                  ],
+                child: FilledButton(
+                  onPressed: () =>
+                      _open(context, MatchEntryScreen(initialMatch: next)),
+                  child: Text('Enter match $next'),
                 ),
               ),
             ],
-          ),
+          ],
         ),
       ),
     );
   }
 
-  Widget _buildClassicView(
-    BuildContext context,
-    TournamentViewModel viewModel,
-    Tournament tournament,
-  ) {
-    return ReorderableListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      itemCount: tournament.teams.length,
-      onReorder: (oldIndex, newIndex) {
-        viewModel.reorderTeams(oldIndex, newIndex);
-      },
-      itemBuilder: (context, index) {
-        final team = tournament.teams[index];
-        return _buildTeamCard(context, viewModel, tournament, team, index);
-      },
-    );
-  }
-
-  Widget _buildGroupFixturesView(
-    BuildContext context,
-    TournamentViewModel viewModel,
-    Tournament tournament,
-  ) {
-    final List<Team> unassignedTeams = tournament.teams.where((t) => t.group == null).toList();
-    final List<String> groupsList = tournament.groupNames ?? [];
-
-    return Column(
-      children: [
-        // Top static action and unassigned teams block
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+  Widget _heading(String title, String hint, VoidCallback onPaste) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  ElevatedButton.icon(
-                    icon: const Icon(Icons.add, size: 18),
-                    label: const Text('ADD GROUP'),
-                    onPressed: () => _showAddGroupDialog(context, viewModel),
-                  ),
-                  if (groupsList.isNotEmpty)
-                    OutlinedButton.icon(
-                      icon: const Icon(Icons.auto_awesome, size: 18),
-                      label: const Text('AUTO DISTRIBUTE'),
-                      onPressed: () => _showAutoDistributeDialog(context, viewModel),
-                    ),
+                  Text(title, style: AppText.section),
+                  const SizedBox(height: 2),
+                  Text(hint, style: AppText.small),
                 ],
               ),
-              if (unassignedTeams.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.redAccent.withOpacity(0.05),
-                    border: Border.all(color: Colors.redAccent.withOpacity(0.3)),
-                    borderRadius: BorderRadius.circular(8),
+            ),
+            TextButton.icon(
+              onPressed: onPaste,
+              icon: const Icon(Icons.content_paste, size: 18),
+              label: const Text('Paste list'),
+            ),
+          ],
+        ),
+      );
+
+  // --- One lobby ---
+
+  List<Widget> _buildTeams(
+    BuildContext context,
+    TournamentViewModel viewModel,
+    Tournament tournament,
+  ) {
+    return [
+      SliverToBoxAdapter(
+        child: _heading(
+          '${tournament.teams.length} teams',
+          'Tap a name to rename, or a badge to add a logo.',
+          () => _pasteTeams(context, viewModel, tournament.teams.length),
+        ),
+      ),
+      SliverPadding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        sliver: SliverReorderableList(
+          itemCount: tournament.teams.length,
+          onReorderItem: viewModel.reorderTeams,
+          proxyDecorator: _liftedRow,
+          itemBuilder: (context, index) {
+            final team = tournament.teams[index];
+            return Padding(
+              key: ValueKey(team.id),
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Panel(
+                cut: 10,
+                padding: const EdgeInsets.fromLTRB(10, 4, 0, 4),
+                child: _TeamRow(
+                  team: team,
+                  onRename: () =>
+                      _renameTeams(context, viewModel, tournament.teams, index),
+                  onLogo: () => _editLogo(context, viewModel, team),
+                  trailing: ReorderableDragStartListener(
+                    index: index,
+                    child: const SizedBox.square(
+                      dimension: 48,
+                      child: Icon(Icons.drag_handle, color: AppColors.muted),
+                    ),
                   ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(
-                            'UNASSIGNED TEAMS (${unassignedTeams.length})',
-                            style: GoogleFonts.bebasNeue(
-                              fontSize: 16,
-                              letterSpacing: 1,
-                              color: Colors.redAccent,
-                            ),
-                          ),
-                          const Icon(Icons.warning_amber_rounded, color: Colors.redAccent, size: 18),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: unassignedTeams.map((team) {
-                          return Draggable<Team>(
-                            data: team,
-                            feedback: Material(
-                              color: Colors.transparent,
-                              child: Chip(
-                                label: Text(team.name),
-                                backgroundColor: AppTheme.accentGold,
-                              ),
-                            ),
-                            childWhenDragging: Opacity(
-                              opacity: 0.5,
-                              child: ActionChip(
-                                label: Text(team.name),
-                                onPressed: () => _showGroupSelectDialog(context, viewModel, tournament, team),
-                              ),
-                            ),
-                            child: ActionChip(
-                              avatar: team.logoPath != null
-                                  ? ClipOval(child: Image.file(File(team.logoPath!), fit: BoxFit.cover, width: 16, height: 16))
-                                  : null,
-                              label: Text(team.name),
-                              backgroundColor: AppTheme.surfaceCard,
-                              onPressed: () => _showGroupSelectDialog(context, viewModel, tournament, team),
-                            ),
-                          );
-                        }).toList(),
-                      ),
-                    ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    ];
+  }
+
+  static Widget _liftedRow(Widget child, int index, Animation<double> _) =>
+      Material(type: MaterialType.transparency, child: child);
+
+  // --- Groups ---
+
+  List<Widget> _buildGroups(
+    BuildContext context,
+    TournamentViewModel viewModel,
+    Tournament tournament,
+  ) {
+    final groups = tournament.groupNames ?? [];
+    final unassigned = tournament.teams.where((t) => t.group == null).toList();
+
+    return [
+      SliverToBoxAdapter(
+        child: _heading(
+          '${tournament.teams.length} teams in ${groups.length} ${groups.length == 1 ? 'group' : 'groups'}',
+          'Hold a team and drag it to another group.',
+          () => _pasteTeams(context, viewModel, tournament.teams.length),
+        ),
+      ),
+      SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          child: Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () => _addGroup(context, viewModel, groups),
+                  icon: const Icon(Icons.add, size: 20),
+                  label: const Text('Add group'),
+                ),
+              ),
+              if (groups.isNotEmpty) ...[
+                const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () => _fillGroups(context, viewModel),
+                    child: const Text('Fill groups'),
                   ),
                 ),
               ],
             ],
           ),
         ),
-
-        // Scrollable Groups List
-        Expanded(
-          child: groupsList.isEmpty
-              ? const Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(24.0),
-                    child: Text(
-                      'No groups created. Tap Add Group to start.',
-                      style: TextStyle(color: AppTheme.textSecondary),
-                    ),
+      ),
+      if (unassigned.isNotEmpty)
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          sliver: SliverToBoxAdapter(
+            child: Panel(
+              borderColor: AppColors.danger,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${unassigned.length} without a group',
+                    style: AppText.section,
                   ),
-                )
-              : Theme(
-                  data: Theme.of(context).copyWith(canvasColor: Colors.transparent),
-                  child: ReorderableListView.builder(
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                    itemCount: groupsList.length,
-                    onReorder: (oldIndex, newIndex) {
-                      viewModel.reorderGroups(oldIndex, newIndex);
-                    },
-                    itemBuilder: (context, index) {
-                      final groupName = groupsList[index];
-                      final groupTeams = tournament.teams.where((t) => t.group == groupName).toList();
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final team in unassigned)
+                        _DraggableTeam(
+                          team: team,
+                          child: SelectTile(
+                            selected: false,
+                            onTap: () =>
+                                _moveTeam(context, viewModel, tournament, team),
+                            child: Text(team.name),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      SliverPadding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        sliver: SliverReorderableList(
+          itemCount: groups.length,
+          onReorderItem: viewModel.reorderGroups,
+          proxyDecorator: _liftedRow,
+          itemBuilder: (context, index) => Padding(
+            key: ValueKey(groups[index]),
+            padding: const EdgeInsets.only(bottom: 12),
+            child:
+                _buildGroup(context, viewModel, tournament, groups[index], index),
+          ),
+        ),
+      ),
+    ];
+  }
 
-                      return DragTarget<Team>(
-                        key: ValueKey(groupName),
-                        onWillAccept: (data) => data?.group != groupName,
-                        onAccept: (team) {
-                          viewModel.updateTeamGroup(team.id, groupName);
-                        },
-                        builder: (context, candidateData, rejectedData) {
-                          final isOver = candidateData.isNotEmpty;
-                          return Card(
-                            key: ValueKey(groupName),
-                            margin: const EdgeInsets.only(bottom: 16),
-                            color: isOver ? AppTheme.neonBlue.withOpacity(0.1) : AppTheme.surfaceCard,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(10),
-                              side: BorderSide(
-                                color: isOver ? AppTheme.neonBlue : AppTheme.dividerColor,
-                                width: isOver ? 1.5 : 1.0,
-                              ),
-                            ),
-                            child: ExpansionTile(
-                              key: PageStorageKey(groupName),
-                              initiallyExpanded: true,
-                              title: Row(
-                                children: [
-                                  ReorderableDragStartListener(
-                                    index: index,
-                                    child: const Icon(Icons.drag_handle, size: 20, color: AppTheme.textSecondary),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text(
-                                      groupName.toUpperCase(),
-                                      style: GoogleFonts.bebasNeue(
-                                        fontSize: 18,
-                                        letterSpacing: 1,
-                                        color: AppTheme.accentGold,
-                                      ),
-                                    ),
-                                  ),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                    decoration: BoxDecoration(
-                                      color: AppTheme.dividerColor,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: Text(
-                                      '${groupTeams.length} Teams',
-                                      style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              trailing: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  IconButton(
-                                    icon: const Icon(Icons.edit, size: 18, color: AppTheme.textSecondary),
-                                    onPressed: () => _showRenameGroupDialog(context, viewModel, groupName),
-                                    tooltip: 'Rename Group',
-                                  ),
-                                  IconButton(
-                                    icon: const Icon(Icons.delete_outline, size: 18, color: Colors.redAccent),
-                                    onPressed: () => _showDeleteGroupConfirmDialog(context, viewModel, groupName),
-                                    tooltip: 'Delete Group',
-                                  ),
-                                ],
-                              ),
-                              children: [
-                                if (groupTeams.isEmpty)
-                                  const Padding(
-                                    padding: EdgeInsets.all(16.0),
-                                    child: Text(
-                                      'No teams in this group. Drag teams here or tap badge to assign.',
-                                      style: TextStyle(fontSize: 12, fontStyle: FontStyle.italic, color: AppTheme.textSecondary),
-                                    ),
-                                  )
-                                else
-                                  ListView.builder(
-                                    shrinkWrap: true,
-                                    physics: const NeverScrollableScrollPhysics(),
-                                    itemCount: groupTeams.length,
-                                    itemBuilder: (context, teamIndex) {
-                                      final team = groupTeams[teamIndex];
-                                      return Draggable<Team>(
-                                        data: team,
-                                        feedback: Material(
-                                          color: Colors.transparent,
-                                          child: Chip(
-                                            label: Text(team.name),
-                                            backgroundColor: AppTheme.accentGold,
-                                          ),
-                                        ),
-                                        childWhenDragging: Opacity(
-                                          opacity: 0.3,
-                                          child: _buildGroupTeamRow(context, viewModel, tournament, team),
-                                        ),
-                                        child: _buildGroupTeamRow(context, viewModel, tournament, team),
-                                      );
-                                    },
-                                  ),
-                              ],
-                            ),
-                          );
-                        },
-                      );
-                    },
+  Widget _buildGroup(
+    BuildContext context,
+    TournamentViewModel viewModel,
+    Tournament tournament,
+    String group,
+    int index,
+  ) {
+    final teams = tournament.teams.where((t) => t.group == group).toList();
+    return DragTarget<Team>(
+      onWillAcceptWithDetails: (details) => details.data.group != group,
+      onAcceptWithDetails: (details) =>
+          viewModel.updateTeamGroup(details.data.id, group),
+      builder: (context, candidates, _) => Panel(
+        padding: const EdgeInsets.fromLTRB(4, 4, 0, 8),
+        color: candidates.isEmpty ? AppColors.surface : AppColors.raised,
+        borderColor: candidates.isEmpty ? AppColors.line : AppColors.accent,
+        child: Column(
+          children: [
+            Row(
+              children: [
+                ReorderableDragStartListener(
+                  index: index,
+                  child: const SizedBox.square(
+                    dimension: 44,
+                    child: Icon(Icons.drag_handle, color: AppColors.muted),
                   ),
                 ),
+                Expanded(
+                  child: Text(
+                    group,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppText.section,
+                  ),
+                ),
+                Text(
+                  '${teams.length} ${teams.length == 1 ? 'team' : 'teams'}',
+                  style: AppText.small,
+                ),
+                PopupMenuButton<VoidCallback>(
+                  icon: const Icon(Icons.more_vert, color: AppColors.muted),
+                  tooltip: 'Options for $group',
+                  onSelected: (action) => action(),
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      value: () => _renameGroup(
+                        context,
+                        viewModel,
+                        tournament.groupNames ?? [],
+                        group,
+                      ),
+                      child: const Text('Rename'),
+                    ),
+                    PopupMenuItem(
+                      value: () => _deleteGroup(context, viewModel, group),
+                      child: Text(
+                        'Delete',
+                        style: AppText.body.copyWith(color: AppColors.danger),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            if (teams.isEmpty)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
+                child: Text(
+                  'Empty. Drag teams here to add them.',
+                  style: AppText.small,
+                ),
+              ),
+            for (final (i, team) in teams.indexed)
+              _DraggableTeam(
+                team: team,
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: _TeamRow(
+                    team: team,
+                    onRename: () => _renameTeams(context, viewModel, teams, i),
+                    onLogo: () => _editLogo(context, viewModel, team),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.swap_vert),
+                      color: AppColors.muted,
+                      tooltip: 'Move ${team.name} to another group',
+                      onPressed: () =>
+                          _moveTeam(context, viewModel, tournament, team),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // --- Actions ---
+
+  Future<void> _editLogo(
+    BuildContext context,
+    TournamentViewModel viewModel,
+    Team team,
+  ) async {
+    if (team.logoPath != null) {
+      final remove = await showAppSheet<bool>(
+        context,
+        title: 'Logo for ${team.name}',
+        builder: (context) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            FilledButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Choose another'),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Remove logo'),
+            ),
+          ],
+        ),
+      );
+      if (remove == null) return;
+      if (remove) {
+        viewModel.updateTeamLogo(team.id, null);
+        return;
+      }
+    }
+    if (!context.mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final path = await pickLogo();
+      if (path != null) viewModel.updateTeamLogo(team.id, path);
+    } catch (_) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('That picture couldn\'t be opened. Try another.'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _pasteTeams(
+    BuildContext context,
+    TournamentViewModel viewModel,
+    int current,
+  ) async {
+    final names = await showAppSheet<List<String>>(
+      context,
+      title: 'Paste your team list',
+      builder: (_) => _PasteTeams(current: current),
+    );
+    if (names != null) viewModel.applyTeamNames(names);
+  }
+
+  void _renameTeams(
+    BuildContext context,
+    TournamentViewModel viewModel,
+    List<Team> teams,
+    int index,
+  ) {
+    showAppSheet<void>(
+      context,
+      title: 'Team name',
+      builder: (_) => _RenameTeams(
+        teams: List.of(teams),
+        start: index,
+        onRename: viewModel.updateTeamName,
+      ),
+    );
+  }
+
+  Future<void> _moveTeam(
+    BuildContext context,
+    TournamentViewModel viewModel,
+    Tournament tournament,
+    Team team,
+  ) async {
+    // An empty string takes the team out of its group.
+    final picked = await showAppSheet<String>(
+      context,
+      title: 'Move ${team.name}',
+      builder: (context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final group in tournament.groupNames ?? <String>[])
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: SelectTile(
+                selected: team.group == group,
+                onTap: () => Navigator.pop(context, group),
+                child: Text(group),
+              ),
+            ),
+          if (team.group != null)
+            TextButton(
+              onPressed: () => Navigator.pop(context, ''),
+              child: const Text('Remove from group'),
+            ),
+        ],
+      ),
+    );
+    if (picked != null) {
+      viewModel.updateTeamGroup(team.id, picked.isEmpty ? null : picked);
+    }
+  }
+
+  Future<void> _addGroup(
+    BuildContext context,
+    TournamentViewModel viewModel,
+    List<String> existing,
+  ) async {
+    final name = await askForText(
+      context,
+      title: 'New group',
+      label: 'Group name',
+      action: 'Add group',
+      taken: existing,
+    );
+    if (name != null) viewModel.addGroup(name);
+  }
+
+  Future<void> _renameGroup(
+    BuildContext context,
+    TournamentViewModel viewModel,
+    List<String> existing,
+    String group,
+  ) async {
+    final name = await askForText(
+      context,
+      title: 'Rename group',
+      label: 'Group name',
+      action: 'Save',
+      initial: group,
+      taken: existing.where((g) => g != group).toList(),
+    );
+    if (name != null && name != group) viewModel.renameGroup(group, name);
+  }
+
+  Future<void> _deleteGroup(
+    BuildContext context,
+    TournamentViewModel viewModel,
+    String group,
+  ) async {
+    final confirmed = await confirmDestructive(
+      context,
+      title: 'Delete $group?',
+      message:
+          'Its teams stay in the tournament without a group. Match pairings are drawn again from the remaining groups.',
+      action: 'Delete',
+    );
+    if (confirmed) viewModel.deleteGroup(group);
+  }
+
+  Future<void> _fillGroups(
+    BuildContext context,
+    TournamentViewModel viewModel,
+  ) async {
+    final text = await askForText(
+      context,
+      title: 'Fill groups in order',
+      label: 'Teams per group',
+      action: 'Fill groups',
+      initial: '16',
+      number: true,
+    );
+    final count = int.tryParse(text ?? '');
+    if (count != null && count > 0) {
+      viewModel.distributeTeamsAutomatically(count);
+    }
+  }
+}
+
+class _MatchStrip extends StatelessWidget {
+  final Tournament tournament;
+  final ValueChanged<int> onOpen;
+  const _MatchStrip({required this.tournament, required this.onOpen});
+
+  @override
+  Widget build(BuildContext context) {
+    final viewModel = context.read<TournamentViewModel>();
+    final next = tournament.nextMatch;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
+          child: Text(
+            '${tournament.playedCount} of ${tournament.numberOfMatches} matches played',
+            style: AppText.section,
+          ),
+        ),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final match in tournament.matchNumbers)
+                  Padding(
+                    padding: EdgeInsets.only(
+                      right: match == tournament.numberOfMatches ? 0 : 8,
+                    ),
+                    child: StartInView(
+                      enabled: match == next,
+                      child: _tile(viewModel, match, isNext: match == next),
+                    ),
+                  ),
+              ],
+            ),
+          ),
         ),
       ],
     );
   }
 
-  Widget _buildGroupTeamRow(
-    BuildContext context,
-    TournamentViewModel viewModel,
-    Tournament tournament,
-    Team team,
-  ) {
-    return ListTile(
-      dense: true,
-      leading: GestureDetector(
-        onTap: () => _pickLogo(context, viewModel, team),
-        child: Stack(
+  Widget _tile(TournamentViewModel viewModel, int match, {required bool isNext}) {
+    final played = tournament.isPlayed(match);
+    final top = played
+        ? viewModel.leaderboardFor(tournament, matchNumber: match).first
+        : null;
+    final groups =
+        tournament.hasGroups ? tournament.matchAt(match)?.playingGroups : null;
+    return SizedBox(
+      width: 124,
+      child: Panel(
+        cut: 10,
+        onTap: () => onOpen(match),
+        padding: const EdgeInsets.all(12),
+        color: isNext ? AppColors.raised : AppColors.surface,
+        borderColor: isNext ? AppColors.accent : AppColors.line,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Container(
-              width: 32,
-              height: 32,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: AppTheme.accentGold.withOpacity(0.3), width: 1),
-                gradient: team.logoPath == null ? AppTheme.getGradientForTeam(team.name) : null,
-              ),
-              child: team.logoPath != null
-                  ? ClipOval(
-                      child: Image.file(
-                        File(team.logoPath!),
-                        fit: BoxFit.cover,
-                        errorBuilder: (context, error, stackTrace) {
-                          return _buildInitialsPlaceholder(team.name);
-                        },
-                      ),
-                    )
-                  : _buildInitialsPlaceholder(team.name),
-            ),
-            Positioned(
-              bottom: 0,
-              right: 0,
-              child: Container(
-                padding: const EdgeInsets.all(1.5),
-                decoration: const BoxDecoration(
-                  color: AppTheme.accentGold,
-                  shape: BoxShape.circle,
-                ),
-                child: const Icon(Icons.camera_alt, size: 7, color: AppTheme.background),
-              ),
-            ),
-          ],
-        ),
-      ),
-      title: InkWell(
-        onTap: () => _showEditNameDialog(context, viewModel, team),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                team.name.toUpperCase(),
-                style: GoogleFonts.bebasNeue(fontSize: 15, letterSpacing: 0.5, color: AppTheme.textPrimary),
+            Text('Match $match', style: AppText.name),
+            if (groups != null)
+              Text(
+                groups
+                    .map((g) => g.replaceFirst(RegExp(r'^Group\s+'), ''))
+                    .join(' vs '),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
+                style: AppText.small,
               ),
-            ),
-            const SizedBox(width: 4),
-            const Icon(Icons.edit, size: 10, color: AppTheme.textSecondary),
-          ],
-        ),
-      ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          InkWell(
-            onTap: () => _showGroupSelectDialog(context, viewModel, tournament, team),
-            borderRadius: BorderRadius.circular(4),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-              decoration: BoxDecoration(
-                color: AppTheme.neonBlue.withOpacity(0.1),
-                border: Border.all(color: AppTheme.neonBlue, width: 0.5),
-                borderRadius: BorderRadius.circular(4),
-              ),
-              child: Text(
-                'Move Group',
-                style: const TextStyle(fontSize: 9, color: AppTheme.neonBlue, fontWeight: FontWeight.bold),
-              ),
-            ),
-          ),
-          IconButton(
-            icon: const Icon(Icons.close, size: 14, color: Colors.redAccent),
-            onPressed: () => viewModel.updateTeamGroup(team.id, null),
-            tooltip: 'Remove from group',
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildTeamCard(
-    BuildContext context,
-    TournamentViewModel viewModel,
-    Tournament tournament,
-    Team team,
-    int index,
-  ) {
-    return Card(
-      key: ValueKey(team.id),
-      margin: const EdgeInsets.only(bottom: 12),
-      clipBehavior: Clip.antiAlias,
-      child: Container(
-        decoration: const BoxDecoration(gradient: AppTheme.darkCardGradient),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-        child: Row(
-          children: [
-            ReorderableDragStartListener(
-              index: index,
-              child: const Padding(
-                padding: EdgeInsets.only(right: 12.0),
-                child: Icon(Icons.drag_indicator, color: AppTheme.textSecondary),
-              ),
-            ),
-            GestureDetector(
-              onTap: () => _pickLogo(context, viewModel, team),
-              child: Stack(
+            const SizedBox(height: 8),
+            if (top != null)
+              Row(
                 children: [
-                  Container(
-                    width: 50,
-                    height: 50,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      border: Border.all(color: AppTheme.accentGold.withOpacity(0.5), width: 1.5),
-                      gradient: team.logoPath == null ? AppTheme.getGradientForTeam(team.name) : null,
-                    ),
-                    child: team.logoPath != null
-                        ? ClipOval(
-                            child: Image.file(
-                              File(team.logoPath!),
-                              fit: BoxFit.cover,
-                              errorBuilder: (context, error, stackTrace) {
-                                return _buildInitialsPlaceholder(team.name);
-                              },
-                            ),
-                          )
-                        : _buildInitialsPlaceholder(team.name),
-                  ),
-                  Positioned(
-                    bottom: 0,
-                    right: 0,
-                    child: Container(
-                      padding: const EdgeInsets.all(3),
-                      decoration: const BoxDecoration(
-                        color: AppTheme.accentGold,
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(Icons.camera_alt, size: 10, color: AppTheme.background),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Row(
-                children: [
+                  TeamBadge.of(top.team, size: 24),
+                  const SizedBox(width: 6),
                   Expanded(
-                    child: InkWell(
-                      onTap: () => _showEditNameDialog(context, viewModel, team),
-                      borderRadius: BorderRadius.circular(4),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 8.0, horizontal: 4.0),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                team.name.toUpperCase(),
-                                style: GoogleFonts.bebasNeue(
-                                  fontSize: 18,
-                                  letterSpacing: 1,
-                                  color: AppTheme.textPrimary,
-                                ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            const Icon(Icons.edit, size: 14, color: AppTheme.textSecondary),
-                          ],
-                        ),
-                      ),
+                    child: Text(
+                      top.team.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppText.small.copyWith(color: AppColors.text),
                     ),
                   ),
-                  if (tournament.format == 'group_fixtures') ...[
-                    const SizedBox(width: 8),
-                    InkWell(
-                      onTap: () => _showGroupSelectDialog(context, viewModel, tournament, team),
-                      borderRadius: BorderRadius.circular(6),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: AppTheme.neonBlue.withOpacity(0.15),
-                          border: Border.all(color: AppTheme.neonBlue, width: 1),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          team.group != null ? team.group!.toUpperCase() : 'NO GROUP',
-                          style: GoogleFonts.bebasNeue(
-                            fontSize: 12,
-                            letterSpacing: 0.5,
-                            color: AppTheme.neonBlue,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
                 ],
+              )
+            else
+              SizedBox(
+                height: 24,
+                child: Text(
+                  isNext ? 'Up next' : 'Not played',
+                  style: AppText.small.copyWith(
+                    color: isNext ? AppColors.accent : AppColors.muted,
+                  ),
+                ),
               ),
-            ),
           ],
         ),
       ),
     );
   }
+}
 
-  Widget _buildInitialsPlaceholder(String name) {
-    final initials = name.trim().split(' ').map((e) => e.isNotEmpty ? e[0] : '').join();
-    final displayText = initials.length > 2 ? initials.substring(0, 2).toUpperCase() : initials.toUpperCase();
-    return Center(
-      child: Text(
-        displayText.isEmpty ? 'T' : displayText,
-        style: GoogleFonts.bebasNeue(
-          fontSize: 14,
-          color: Colors.white,
+class _TeamRow extends StatelessWidget {
+  final Team team;
+  final VoidCallback onRename;
+  final VoidCallback onLogo;
+  final Widget trailing;
+
+  const _TeamRow({
+    required this.team,
+    required this.onRename,
+    required this.onLogo,
+    required this.trailing,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Semantics(
+          button: true,
+          label: team.logoPath == null
+              ? 'Add a logo for ${team.name}'
+              : 'Change the logo for ${team.name}',
+          excludeSemantics: true,
+          child: InkWell(
+            onTap: onLogo,
+            customBorder: const CircleBorder(),
+            child: Padding(
+              padding: const EdgeInsets.all(4),
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  TeamBadge.of(team),
+                  if (team.logoPath == null)
+                    const Positioned(
+                      right: -3,
+                      bottom: -3,
+                      child: CircleAvatar(
+                        radius: 9,
+                        backgroundColor: AppColors.text,
+                        child: Icon(
+                          Icons.add_a_photo,
+                          size: 10,
+                          color: AppColors.background,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
         ),
-      ),
+        Expanded(
+          child: InkWell(
+            onTap: onRename,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 13),
+              child: Text(
+                team.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppText.name,
+              ),
+            ),
+          ),
+        ),
+        trailing,
+      ],
     );
   }
+}
 
-  void _pickLogo(BuildContext context, TournamentViewModel viewModel, Team team) async {
-    final picker = ImagePicker();
-    final pickedFile = await picker.pickImage(source: ImageSource.gallery, imageQuality: 80);
+/// Hold to drag, so a normal swipe still scrolls the list.
+class _DraggableTeam extends StatelessWidget {
+  final Team team;
+  final Widget child;
+  const _DraggableTeam({required this.team, required this.child});
 
-    if (pickedFile != null) {
-      viewModel.updateTeamLogo(team.id, pickedFile.path);
+  @override
+  Widget build(BuildContext context) {
+    return LongPressDraggable<Team>(
+      data: team,
+      dragAnchorStrategy: pointerDragAnchorStrategy,
+      feedback: FractionalTranslation(
+        translation: const Offset(-0.5, -1.2),
+        child: SelectTile(selected: true, onTap: null, child: Text(team.name)),
+      ),
+      childWhenDragging: Opacity(opacity: 0.35, child: child),
+      child: child,
+    );
+  }
+}
+
+/// Renames one team, or walks through the whole list without closing.
+class _RenameTeams extends StatefulWidget {
+  final List<Team> teams;
+  final int start;
+  final void Function(String id, String name) onRename;
+
+  const _RenameTeams({
+    required this.teams,
+    required this.start,
+    required this.onRename,
+  });
+
+  @override
+  State<_RenameTeams> createState() => _RenameTeamsState();
+}
+
+class _RenameTeamsState extends State<_RenameTeams> {
+  late int _index = widget.start;
+  final _name = TextEditingController();
+  final _focus = FocusNode();
+
+  bool get _isLast => _index == widget.teams.length - 1;
+
+  @override
+  void initState() {
+    super.initState();
+    _show(_index);
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _show(int index) {
+    _index = index;
+    _name.text = widget.teams[index].name;
+    _name.selection =
+        TextSelection(baseOffset: 0, extentOffset: _name.text.length);
+  }
+
+  void _commit() {
+    final team = widget.teams[_index];
+    final name = _name.text.trim();
+    if (name.isNotEmpty && name != team.name) widget.onRename(team.id, name);
+  }
+
+  void _next() {
+    _commit();
+    if (_isLast) {
+      Navigator.pop(context);
+      return;
     }
+    setState(() => _show(_index + 1));
+    _focus.requestFocus();
   }
 
-  void _showEditNameDialog(BuildContext context, TournamentViewModel viewModel, Team team) {
-    final controller = TextEditingController(text: team.name);
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: AppTheme.surfaceCard,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: const BorderSide(color: AppTheme.dividerColor),
-        ),
-        title: Text(
-          'RENAME TEAM',
-          style: GoogleFonts.bebasNeue(
-            letterSpacing: 1.5,
-            color: AppTheme.accentGold,
-          ),
-        ),
-        content: TextField(
-          controller: controller,
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextField(
+          controller: _name,
+          focusNode: _focus,
           autofocus: true,
-          style: const TextStyle(color: AppTheme.textPrimary),
-          decoration: const InputDecoration(
-            labelText: 'Team Name',
-            hintText: 'e.g., GodLike',
+          style: AppText.body.copyWith(fontSize: 17),
+          textCapitalization: TextCapitalization.words,
+          textInputAction:
+              _isLast ? TextInputAction.done : TextInputAction.next,
+          onEditingComplete: _next,
+          decoration: InputDecoration(
+            labelText: 'Team ${_index + 1} of ${widget.teams.length}',
           ),
         ),
-        actions: [
-          TextButton(
-            child: const Text('CANCEL', style: TextStyle(color: AppTheme.textSecondary)),
-            onPressed: () => Navigator.pop(context),
-          ),
-          ElevatedButton(
-            child: const Text('SAVE'),
-            onPressed: () {
-              if (controller.text.trim().isNotEmpty) {
-                viewModel.updateTeamName(team.id, controller.text.trim());
-              }
-              Navigator.pop(context);
-            },
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showGroupSelectDialog(
-    BuildContext context,
-    TournamentViewModel viewModel,
-    Tournament tournament,
-    Team team,
-  ) {
-    final List<String> groupsList = tournament.groupNames ?? [];
-
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: AppTheme.surfaceCard,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: const BorderSide(color: AppTheme.dividerColor),
-        ),
-        title: Text(
-          'ASSIGN GROUP',
-          style: GoogleFonts.bebasNeue(
-            letterSpacing: 1.5,
-            color: AppTheme.accentGold,
-          ),
-        ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (team.group != null)
-                ListTile(
-                  title: const Text('None (Unassign)', style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold)),
-                  trailing: const Icon(Icons.clear, color: Colors.redAccent),
-                  onTap: () {
-                    viewModel.updateTeamGroup(team.id, null);
-                    Navigator.pop(context);
-                  },
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton(
+                onPressed: () {
+                  _commit();
+                  Navigator.pop(context);
+                },
+                child: const Text('Save'),
+              ),
+            ),
+            if (!_isLast) ...[
+              const SizedBox(width: 10),
+              Expanded(
+                child: FilledButton(
+                  onPressed: _next,
+                  child: const Text('Save and next'),
                 ),
-              ...groupsList.map((g) {
-                final isCurrent = team.group == g;
-                return ListTile(
-                  title: Text(g, style: const TextStyle(fontWeight: FontWeight.bold)),
-                  trailing: isCurrent ? const Icon(Icons.check, color: AppTheme.neonBlue) : null,
-                  onTap: () {
-                    viewModel.updateTeamGroup(team.id, g);
-                    Navigator.pop(context);
-                  },
-                );
-              }).toList(),
+              ),
             ],
-          ),
+          ],
         ),
-      ),
+      ],
     );
   }
+}
 
-  void _showAddGroupDialog(BuildContext context, TournamentViewModel viewModel) {
-    final controller = TextEditingController();
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: AppTheme.surfaceCard,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: const BorderSide(color: AppTheme.dividerColor),
+class _PasteTeams extends StatefulWidget {
+  final int current;
+  const _PasteTeams({required this.current});
+
+  @override
+  State<_PasteTeams> createState() => _PasteTeamsState();
+}
+
+class _PasteTeamsState extends State<_PasteTeams> {
+  static const _limit = 1024;
+  final _text = TextEditingController();
+  List<String> _names = [];
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  void _read() =>
+      setState(() => _names = parseTeamNames(_text.text).take(_limit).toList());
+
+  Future<void> _paste() async {
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted || clip?.text == null) return;
+    _text.text = clip!.text!;
+    _read();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final found = _names.length;
+    final extra = found - widget.current;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        OutlinedButton.icon(
+          onPressed: _paste,
+          icon: const Icon(Icons.content_paste, size: 20),
+          label: const Text('Paste from clipboard'),
         ),
-        title: Text(
-          'CREATE NEW GROUP',
-          style: GoogleFonts.bebasNeue(letterSpacing: 1.5, color: AppTheme.accentGold),
-        ),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          style: const TextStyle(color: AppTheme.textPrimary),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _text,
+          onChanged: (_) => _read(),
+          minLines: 5,
+          maxLines: 8,
+          style: AppText.body,
           decoration: const InputDecoration(
-            labelText: 'Group Name',
-            hintText: 'e.g., Red Dragons',
+            hintText: '1. Night Owls\n2. Crimson Hawks\n3. Team Vortex',
           ),
         ),
-        actions: [
-          TextButton(
-            child: const Text('CANCEL', style: TextStyle(color: AppTheme.textSecondary)),
-            onPressed: () => Navigator.pop(context),
-          ),
-          ElevatedButton(
-            child: const Text('CREATE'),
-            onPressed: () {
-              if (controller.text.trim().isNotEmpty) {
-                viewModel.addGroup(controller.text.trim());
-              }
-              Navigator.pop(context);
-            },
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showRenameGroupDialog(BuildContext context, TournamentViewModel viewModel, String oldName) {
-    final controller = TextEditingController(text: oldName);
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: AppTheme.surfaceCard,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: const BorderSide(color: AppTheme.dividerColor),
+        const SizedBox(height: 10),
+        Text(
+          found == 0
+              ? 'One team per line. Slot numbers are removed for you.'
+              : [
+                  _names.take(3).join(', '),
+                  if (found > 3) ' and ${found - 3} more',
+                  '.',
+                  if (extra > 0) ' Adds $extra ${extra == 1 ? 'team' : 'teams'}.',
+                  if (extra < 0) ' The last ${-extra} keep their names.',
+                ].join(),
+          style: AppText.small,
         ),
-        title: Text(
-          'RENAME GROUP',
-          style: GoogleFonts.bebasNeue(letterSpacing: 1.5, color: AppTheme.accentGold),
-        ),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          style: const TextStyle(color: AppTheme.textPrimary),
-          decoration: const InputDecoration(
-            labelText: 'New Group Name',
+        const SizedBox(height: 14),
+        FilledButton(
+          onPressed: found == 0 ? null : () => Navigator.pop(context, _names),
+          child: Text(
+            found == 0 ? 'Use names' : 'Use $found ${found == 1 ? 'name' : 'names'}',
           ),
         ),
-        actions: [
-          TextButton(
-            child: const Text('CANCEL', style: TextStyle(color: AppTheme.textSecondary)),
-            onPressed: () => Navigator.pop(context),
-          ),
-          ElevatedButton(
-            child: const Text('SAVE'),
-            onPressed: () {
-              if (controller.text.trim().isNotEmpty) {
-                viewModel.renameGroup(oldName, controller.text.trim());
-              }
-              Navigator.pop(context);
-            },
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showDeleteGroupConfirmDialog(BuildContext context, TournamentViewModel viewModel, String groupName) {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: AppTheme.surfaceCard,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: const BorderSide(color: AppTheme.dividerColor),
-        ),
-        title: Text(
-          'DELETE GROUP?',
-          style: GoogleFonts.bebasNeue(letterSpacing: 1.5, color: Colors.redAccent),
-        ),
-        content: Text(
-          'Are you sure you want to delete "$groupName"? All teams in this group will become unassigned. This action cannot be undone.',
-          style: const TextStyle(color: AppTheme.textPrimary),
-        ),
-        actions: [
-          TextButton(
-            child: const Text('CANCEL', style: TextStyle(color: AppTheme.textSecondary)),
-            onPressed: () => Navigator.pop(context),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent),
-            child: const Text('DELETE'),
-            onPressed: () {
-              viewModel.deleteGroup(groupName);
-              Navigator.pop(context);
-            },
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showAutoDistributeDialog(BuildContext context, TournamentViewModel viewModel) {
-    final controller = TextEditingController(text: '16');
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: AppTheme.surfaceCard,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: const BorderSide(color: AppTheme.dividerColor),
-        ),
-        title: Text(
-          'AUTO DISTRIBUTE TEAMS',
-          style: GoogleFonts.bebasNeue(letterSpacing: 1.5, color: AppTheme.accentGold),
-        ),
-        content: TextField(
-          controller: controller,
-          keyboardType: TextInputType.number,
-          autofocus: true,
-          style: const TextStyle(color: AppTheme.textPrimary),
-          decoration: const InputDecoration(
-            labelText: 'Teams Per Group',
-            hintText: 'e.g., 16',
-          ),
-        ),
-        actions: [
-          TextButton(
-            child: const Text('CANCEL', style: TextStyle(color: AppTheme.textSecondary)),
-            onPressed: () => Navigator.pop(context),
-          ),
-          ElevatedButton(
-            child: const Text('DISTRIBUTE'),
-            onPressed: () {
-              final val = int.tryParse(controller.text);
-              if (val != null && val > 0) {
-                viewModel.distributeTeamsAutomatically(val);
-              }
-              Navigator.pop(context);
-            },
-          ),
-        ],
-      ),
+      ],
     );
   }
 }
