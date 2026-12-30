@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../data/game_info.dart';
@@ -476,12 +478,7 @@ class _MatchEntryScreenState extends State<MatchEntryScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      team.name,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppText.name.copyWith(height: 1),
-                    ),
+                    _TeamName(team.name),
                     Text(
                       '${_points(tournament.pointSystem, entry)} pts',
                       style: AppText.small,
@@ -509,6 +506,11 @@ class _MatchEntryScreenState extends State<MatchEntryScreen> {
                 color: AppColors.muted,
                 tooltip: 'Bonus and penalty',
                 constraints: const BoxConstraints.tightFor(width: 36, height: 48),
+                // Without this the button is padded back out to 48 wide, and
+                // on a narrow phone that width comes out of the team's name.
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
                 padding: EdgeInsets.zero,
                 onPressed: () =>
                     setState(() => entry.expanded = !entry.expanded),
@@ -544,6 +546,59 @@ class _MatchEntryScreenState extends State<MatchEntryScreen> {
           ],
         ],
       ),
+    );
+  }
+}
+
+/// A team's name on up to two lines. A word too long for the column is drawn
+/// smaller, down to [_smallest] of full size, instead of being split in the
+/// middle.
+class _TeamName extends StatelessWidget {
+  final String name;
+  const _TeamName(this.name);
+
+  static final _style = AppText.name.copyWith(height: 1);
+  static const _smallest = 0.7;
+
+  @override
+  Widget build(BuildContext context) {
+    // Measured exactly as it will be drawn: the theme adds letter spacing.
+    final drawn = DefaultTextStyle.of(context).style.merge(_style);
+    final words = name.trim().split(RegExp(r'\s+'));
+    final painter = TextPainter(
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      maxLines: 1,
+    );
+    double widestWord(double fontSize) {
+      var widest = 0.0;
+      for (final word in words) {
+        painter
+          ..text = TextSpan(text: word, style: drawn.copyWith(fontSize: fontSize))
+          ..layout();
+        widest = max(widest, painter.width);
+      }
+      return widest;
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final full = _style.fontSize!;
+        var size = full;
+        // Letter spacing doesn't shrink with the font, so one step can fall
+        // just short of fitting.
+        for (var step = 0; step < 3 && size > full * _smallest; step++) {
+          final widest = widestWord(size);
+          if (widest <= constraints.maxWidth) break;
+          size = max(full * _smallest, size * constraints.maxWidth / widest * 0.99);
+        }
+        return Text(
+          name,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: _style.copyWith(fontSize: size),
+        );
+      },
     );
   }
 }

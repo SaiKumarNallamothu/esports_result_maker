@@ -5,6 +5,7 @@ import 'package:esports_result_maker/views/tournament/match_entry_screen.dart';
 import 'package:esports_result_maker/views/tournament/result_table_screen.dart';
 import 'package:esports_result_maker/views/tournament/team_management_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support.dart';
 
@@ -42,5 +43,31 @@ void main() {
         }
       });
     }
+  }
+
+  for (final scale in [1.0, 1.3]) {
+    testWidgets('match entry keeps each word of a team name whole at text size $scale', (tester) async {
+      phone(tester, textScale: scale);
+      final t = sampleTournament();
+      final vm = await startApp([t]);
+      await tester.pumpWidget(wrapApp(vm, const MatchEntryScreen()));
+      await tester.pumpAndSettle();
+
+      var checked = 0;
+      for (final team in t.teams) {
+        final name = find.text(team.name);
+        if (name.evaluate().isEmpty) continue; // further down the list
+        final paragraph = tester.renderObject<RenderParagraph>(name);
+        for (final word in RegExp(r'\S+').allMatches(team.name)) {
+          final lines = paragraph
+              .getBoxesForSelection(TextSelection(baseOffset: word.start, extentOffset: word.end))
+              .map((box) => box.top)
+              .toSet();
+          expect(lines.length, lessThan(2), reason: '"${word[0]}" in "${team.name}" is split');
+        }
+        checked++;
+      }
+      expect(checked, greaterThan(2));
+    });
   }
 }
